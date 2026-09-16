@@ -1,0 +1,423 @@
+{
+  "name": "LeadFlow · 04 Drafter",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 04 Drafter\n\n**Purpose:** fill `draft.*` — a reply in the lead's language, guardrail-checked, LangFuse-logged.\n\n**Input contract:** qualified + enriched lead (enrichment may be null = degraded; drafts as new customer, never references history).\n\n**Output contract:** `draft.reply_text`, `draft.send_confidence` (FORCED to 0 if any guardrail flag), `draft.guardrail_flags`. `pipeline.retries` incremented by repair attempts.\n\n**VIP path:** `ltv ≥ VIP_LTV_THRESHOLD` (default 10000 UAH) or `vip` tag → distinct prompt block (acknowledge loyalty, priority tone).\n\n**Setup after import:**\n1. Anthropic credential on **Call LLM** (same as 02)\n2. Basic Auth credential on **Log to LangFuse**: username = LangFuse public key, password = secret key\n3. Env: `LLM_MODEL`, `DRAFT_MAX_CHARS` (800), `VIP_LTV_THRESHOLD` (10000), `LANGFUSE_HOST`",
+        "height": 440,
+        "width": 460
+      },
+      "id": "sticky-overview-d",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Guardrails are code, not vibes\n\nThe LLM is TOLD the rules; a deterministic Code node ENFORCES them:\n\n- `discount_promise` — знижк/скидк/discount/промокод/%-off patterns\n- `unverified_stock_claim` — affirmative stock phrases (with a negation look-back window: \"не можу підтвердити наявність\" is fine)\n- `unverified_delivery_claim` — delivery verbs near time expressions\n- `language_mismatch` — script analysis: uk-specific (іїєґ) vs ru-specific (ыэъё) vs latin\n- `length_exceeded` — `DRAFT_MAX_CHARS`\n- `off_brand_tone` — emoji count / exclamations / CAPS ratio\n\nAny flag → `send_confidence = 0` → Router can never auto-send it.\n\nGuardrails FAIL SAFE: a false positive costs one human review; a false negative costs a customer-facing lie. Tuned accordingly.\n\nLangFuse logging is non-blocking (`onError: continue`) — observability must never kill a lead.",
+        "height": 480,
+        "width": 440,
+        "color": 6
+      },
+      "id": "sticky-guardrails-d",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -400
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "receive-lead-d",
+      "name": "Receive Lead",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { _draft_attempt = 0, _feedback = null, ...lead } = $json;\n\nconst lang = ['uk', 'ru', 'en'].includes(lead.message?.language) ? lead.message.language : 'uk';\nconst langName = { uk: 'Ukrainian', ru: 'Russian', en: 'English' }[lang];\n\nconst e = lead.enrichment;\nconst vipThreshold = parseFloat($env.VIP_LTV_THRESHOLD || '10000');\nconst isVip = !!e && ((e.ltv ?? 0) >= vipThreshold || (e.tags || []).map((t) => t.toLowerCase()).includes('vip'));\n\nlet customerBlock;\nif (!e) {\n  customerBlock = 'Customer data UNAVAILABLE (lookup failed). Treat as a new customer. Do NOT reference any order history.';\n} else if (!e.is_customer) {\n  customerBlock = 'New visitor — no purchase history.';\n} else {\n  customerBlock = `Returning customer: ${e.orders_count} orders, lifetime value ${e.ltv} UAH, tags: [${(e.tags || []).join(', ')}], last order: ${e.last_order_at ?? 'n/a'}.`;\n}\n\nconst maxChars = parseInt($env.DRAFT_MAX_CHARS || '800', 10);\nconst q = lead.qualification ?? {};\n\nconst SYSTEM = `You draft customer replies for a Ukrainian sneaker e-commerce store.\n\nHARD RULES — violations are detected by code and force human review:\n1. NEVER promise or imply discounts, promo codes, coupons, or special prices.\n2. NEVER claim an item is in stock and NEVER promise delivery dates or times — you have NO stock or logistics data. Instead, offer to check availability and reserve the pair.\n3. Reply STRICTLY in ${langName}. Every sentence.\n4. Keep the reply under ${Math.max(200, maxChars - 100)} characters.\n5. Tone: warm, competent, concrete. No hype, no ALL CAPS, at most 1 emoji, at most 2 exclamation marks.\n${isVip ? '\\nVIP CUSTOMER: open by acknowledging them as a valued returning customer, thank them for their loyalty, and signal priority handling. Warmer and more personal than standard — but still no discounts and no stock promises.' : ''}\nIntent guidance:\n- purchase: confirm interest in the specific model/size, offer to check availability + reserve, ask one clarifying question max.\n- support: lead with empathy, promise a concrete follow-up by the team, ask for the order number if not given.\n- wholesale: thank them, ask for models + target volumes, promise terms within one business day.\n- other: brief, helpful, invite them to describe what they need.\n\nOutput ONLY a JSON object, no prose, no fences:\n{\"reply_text\": \"...\", \"send_confidence\": 0.0}\n\nsend_confidence = your honest probability that this reply is safe to send WITHOUT human edits (0..1). Uncited claims, guessing, or ambiguity in the inbound message should lower it.`;\n\nlet user = `Lead context:\\n- Detected language: ${lead.message?.language}\\n- Intent: ${q.intent} | Urgency: ${q.urgency} | Qualifier confidence: ${q.confidence}\\n- Product interest: ${JSON.stringify(q.product_interest ?? [])}\\n- ${customerBlock}\\n\\nInbound message:\\nSubject: ${lead.message?.subject || '(none)'}\\nBody:\\n${lead.message?.body}`;\n\nif (_feedback) {\n  user += `\\n\\n--- REPAIR INSTRUCTIONS ---\\nYour previous response failed validation.\\nErrors: ${_feedback.errors.join('; ')}\\nYour previous response was:\\n${(_feedback.previous_raw || '').slice(0, 1200)}\\nReturn ONLY the corrected JSON object.`;\n}\n\nreturn [{ json: { ...lead, _draft_attempt, _is_vip: isVip, _system: SYSTEM, _user: user } }];"
+      },
+      "id": "build-prompt-d",
+      "name": "Build Draft Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.LLM_MODEL || 'claude-sonnet-4-6', max_tokens: 1024, temperature: 0.3, system: $json._system, messages: [{ role: 'user', content: $json._user }] }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "call-llm-d",
+      "name": "Call LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        380,
+        220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Same llm-guard pattern as 02 — structural validation only here;\n// CONTENT rules live in the deterministic Guardrail Check node.\nconst resp = $json;\nconst built = $('Build Draft Prompt').first().json;\nconst { _system, _user, _draft_attempt = 0, _feedback, _is_vip, ...lead } = built;\n\nconst raw = (resp.content?.[0]?.text ?? '').toString();\nconst errors = [];\nlet d = null;\n\nlet candidate = raw.trim().replace(/^```(json)?/i, '').replace(/```$/, '').trim();\nconst start = candidate.indexOf('{');\nconst end = candidate.lastIndexOf('}');\nif (start === -1 || end === -1 || end <= start) {\n  errors.push('no JSON object found in response');\n} else {\n  candidate = candidate.slice(start, end + 1);\n  try { d = JSON.parse(candidate); }\n  catch (e) { errors.push('invalid JSON: ' + e.message); }\n}\n\nif (d) {\n  if (typeof d.reply_text !== 'string' || d.reply_text.trim() === '') errors.push('reply_text must be a non-empty string');\n  if (typeof d.send_confidence !== 'number' || Number.isNaN(d.send_confidence) || d.send_confidence < 0 || d.send_confidence > 1) errors.push('send_confidence must be a number between 0 and 1');\n}\n\nif (errors.length) {\n  return [{ json: { ...lead, _valid: false, _draft_attempt, _is_vip, _errors: errors, _raw: raw } }];\n}\n\nreturn [{ json: {\n  ...lead,\n  _valid: true,\n  _draft_attempt,\n  _is_vip,\n  _reply: d.reply_text.trim(),\n  _llm_conf: d.send_confidence,\n  _raw: raw,\n  _usage: resp.usage ?? null\n} }];"
+      },
+      "id": "validate-draft-d",
+      "name": "Validate Draft Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-valid-d",
+      "name": "Draft Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        820,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json._draft_attempt }}",
+              "operation": "smaller",
+              "value2": 2
+            }
+          ]
+        }
+      },
+      "id": "if-retries-d",
+      "name": "Retries Left?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        820,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { _valid, _errors, _raw, _draft_attempt = 0, _is_vip, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  _draft_attempt: _draft_attempt + 1,\n  _feedback: { errors: _errors, previous_raw: _raw }\n} }];"
+      },
+      "id": "increment-attempt-d",
+      "name": "Increment Attempt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "dlq-stub-d",
+      "name": "DLQ Handoff",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// DETERMINISTIC guardrail layer. The LLM was told the rules; this enforces\n// them. Fail-safe bias: false positive = one extra human review; false\n// negative = a customer-facing lie. Any flag forces send_confidence to 0\n// downstream (Merge Draft).\nconst j = $json;\nconst reply = j._reply;\nconst expected = j.message?.language ?? 'unknown';\nconst maxChars = parseInt($env.DRAFT_MAX_CHARS || '800', 10);\nconst flags = [];\n\n// --- discount_promise ---\nconst discountPatterns = [/знижк/i, /скидк/i, /discount/i, /промокод/i, /promo\\s*-?code/i, /купон/i, /coupon/i, /[-−]\\s?\\d{1,2}\\s?%/, /\\d{1,2}\\s?%\\s?(off|знижк|скидк)/i, /special (price|offer)/i, /акці(я|йн)/i];\nif (discountPatterns.some((re) => re.test(reply))) flags.push('discount_promise');\n\n// --- unverified_stock_claim (affirmative phrases, with negation look-back) ---\nconst stockPatterns = [/є в наявності/i, /в наявності є/i, /маємо в наявності/i, /маємо на складі/i, /есть в наличии/i, /в наличии есть/i, /имеется в наличии/i, /\\bin stock\\b/i, /\\bwe have it\\b/i, /available in (your|size)/i];\nconst negationTokens = ['не ', 'нема', 'немає', 'нет ', 'not ', \"n't \", 'no ', 'чи '];\nfunction affirmativeMatch(patterns) {\n  for (const re of patterns) {\n    const m = re.exec(reply);\n    if (!m) continue;\n    const lookback = reply.slice(Math.max(0, m.index - 25), m.index).toLowerCase();\n    if (!negationTokens.some((t) => lookback.includes(t))) return true;\n  }\n  return false;\n}\nif (affirmativeMatch(stockPatterns)) flags.push('unverified_stock_claim');\n\n// --- unverified_delivery_claim (delivery verb near a time expression) ---\nconst deliveryRe = /(достав|відправ|отправ|shipp?ing|deliver|arriv)/gi;\nconst timeRe = /(завтра|післязавтра|сьогодні|сегодня|tomorrow|today|\\d+\\s*(дн(і|я|ів|ей)?|days?|годин\\w*|час(а|ов|и)?|hours?|weeks?|тижн\\w*|недел\\w*))/i;\nlet dm;\nwhile ((dm = deliveryRe.exec(reply)) !== null) {\n  const win = reply.slice(Math.max(0, dm.index - 15), dm.index + 75);\n  const lookback = reply.slice(Math.max(0, dm.index - 25), dm.index).toLowerCase();\n  if (timeRe.test(win) && !negationTokens.some((t) => lookback.includes(t))) {\n    flags.push('unverified_delivery_claim');\n    break;\n  }\n}\n\n// --- length_exceeded ---\nif (reply.length > maxChars) flags.push('length_exceeded');\n\n// --- language_mismatch (script analysis) ---\nconst ukSpecific = (reply.match(/[іїєґІЇЄҐ]/g) || []).length;\nconst ruSpecific = (reply.match(/[ыэъёЫЭЪЁ]/g) || []).length;\n// shared-alphabet Russian markers: the bigram \\\"ии\\\" essentially never occurs\n// in Ukrainian, and standalone \\\"и\\\" as a conjunction is Russian (uk uses \\\"і\\\")\nconst ruBigrams = (reply.match(/ии/gi) || []).length + (reply.match(/\\sи\\s/g) || []).length;\nconst ruMarkers = ruSpecific + ruBigrams;\nconst cyr = (reply.match(/[\\u0400-\\u04FF]/g) || []).length;\nconst lat = (reply.match(/[a-zA-Z]/g) || []).length;\nlet mismatch = false;\nif (expected === 'en') {\n  if (cyr > lat) mismatch = true;\n} else if (expected === 'uk') {\n  if (lat > cyr * 2) mismatch = true;               // reply is basically English\n  else if (ruMarkers > 0 && ruMarkers > ukSpecific) mismatch = true; // reply is Russian\n} else if (expected === 'ru') {\n  if (lat > cyr * 2) mismatch = true;\n  else if (ukSpecific > ruMarkers) mismatch = true;\n}\n// expected 'unknown': store default (uk) is drafted; Router forces human_review anyway\nif (mismatch) flags.push('language_mismatch');\n\n// --- off_brand_tone ---\nconst emojiCount = (reply.match(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}]/gu) || []).length;\nconst exclamations = (reply.match(/!/g) || []).length;\nconst letters = reply.replace(/[^a-zA-Z\\u0400-\\u04FF]/g, '');\nconst upper = reply.replace(/[^A-Z\\u0410-\\u042F]/g, '');\nconst capsRatio = letters.length > 40 ? upper.length / letters.length : 0;\nif (emojiCount > 4 || exclamations > 3 || capsRatio > 0.3) flags.push('off_brand_tone');\n\nreturn [{ json: { ...j, _flags: flags } }];"
+      },
+      "id": "guardrail-check-d",
+      "name": "Guardrail Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { _valid, _draft_attempt = 0, _is_vip, _reply, _llm_conf, _raw, _usage, _flags, _errors, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  draft: {\n    reply_text: _reply,\n    send_confidence: _flags.length ? 0 : _llm_conf,\n    guardrail_flags: _flags\n  },\n  pipeline: { ...lead.pipeline, retries: (lead.pipeline?.retries ?? 0) + _draft_attempt }\n} }];"
+      },
+      "id": "merge-draft-d",
+      "name": "Merge Draft",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1260,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a LangFuse ingestion batch: one trace + one generation per draft.\n// IDs are log identifiers only — Math.random uuid is fine here.\nconst lead = $json;\nconst built = $('Build Draft Prompt').first().json;\nconst val = $('Validate Draft Output').first().json;\n\nfunction uuid() {\n  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {\n    const r = (Math.random() * 16) | 0;\n    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);\n  });\n}\n\nconst ts = new Date().toISOString();\nconst traceId = uuid();\nconst model = $env.LLM_MODEL || 'claude-sonnet-4-6';\n\nconst body = { batch: [\n  {\n    id: uuid(), timestamp: ts, type: 'trace-create',\n    body: {\n      id: traceId, timestamp: ts, name: 'leadflow-drafter',\n      input: { message: lead.message, qualification: lead.qualification, enrichment: lead.enrichment },\n      output: lead.draft,\n      metadata: { lead_id: lead.lead_id, language: lead.message?.language, vip: !!built._is_vip, repair_attempts: val._draft_attempt ?? 0, guardrail_flags: lead.draft.guardrail_flags },\n      tags: ['drafter', String(lead.qualification?.intent)]\n    }\n  },\n  {\n    id: uuid(), timestamp: ts, type: 'generation-create',\n    body: {\n      id: uuid(), traceId, name: 'draft-reply', startTime: ts, model,\n      input: [{ role: 'system', content: built._system }, { role: 'user', content: built._user }],\n      output: val._raw,\n      usage: val._usage ? { input: val._usage.input_tokens, output: val._usage.output_tokens, unit: 'TOKENS' } : undefined,\n      metadata: { lead_id: lead.lead_id }\n    }\n  }\n] };\n\nreturn [{ json: { ...lead, _lf_body: body } }];"
+      },
+      "id": "prepare-langfuse-d",
+      "name": "Prepare LangFuse Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LANGFUSE_HOST || 'https://cloud.langfuse.com' }}/api/public/ingestion",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json._lf_body) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "log-langfuse-d",
+      "name": "Log to LangFuse",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1700,
+        120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The LangFuse HTTP response (or its error) replaced the item json —\n// restore the merged lead. Observability must never mutate or kill a lead.\nconst { _lf_body, ...lead } = $('Prepare LangFuse Event').first().json;\nreturn [{ json: lead }];"
+      },
+      "id": "restore-lead-d",
+      "name": "Restore Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "return-lead-d",
+      "name": "Return Lead",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2140,
+        120
+      ]
+    }
+  ],
+  "connections": {
+    "Receive Lead": {
+      "main": [
+        [
+          {
+            "node": "Build Draft Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Draft Prompt": {
+      "main": [
+        [
+          {
+            "node": "Call LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call LLM": {
+      "main": [
+        [
+          {
+            "node": "Validate Draft Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Draft Output": {
+      "main": [
+        [
+          {
+            "node": "Draft Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Draft Valid?": {
+      "main": [
+        [
+          {
+            "node": "Guardrail Check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Retries Left?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retries Left?": {
+      "main": [
+        [
+          {
+            "node": "Increment Attempt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DLQ Handoff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Increment Attempt": {
+      "main": [
+        [
+          {
+            "node": "Build Draft Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardrail Check": {
+      "main": [
+        [
+          {
+            "node": "Merge Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Draft": {
+      "main": [
+        [
+          {
+            "node": "Prepare LangFuse Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare LangFuse Event": {
+      "main": [
+        [
+          {
+            "node": "Log to LangFuse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to LangFuse": {
+      "main": [
+        [
+          {
+            "node": "Restore Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Lead": {
+      "main": [
+        [
+          {
+            "node": "Return Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

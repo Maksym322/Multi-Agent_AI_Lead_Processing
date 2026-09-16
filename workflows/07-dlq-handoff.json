@@ -1,0 +1,125 @@
+{
+  "name": "LeadFlow · 07 DLQ Handoff",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 07 DLQ Handoff (shared)\n\nThe ONE dead-letter implementation. Called from: 01 (malformed payload, contract-invalid), 02/04 (LLM repair exhausted), and 00 Error Handler (any unhandled workflow error).\n\n**Build DLQ Row is defensive** — it classifies the caller by payload shape (tested heuristics), so callers just call, no context ceremony.\n\n**Zero-silent-loss chain:** Sheets append `onError: continue` → Telegram alert (retry ×3, `onError: continue`) → **Verify Logged throws if BOTH failed**, making the failure visible in the executions list. Loop bound: 00's call into this workflow is itself continue-on-error, so a dead Sheets+Telegram costs at most 2 handler runs per original failure, never an infinite cascade.\n\n**Setup:** Sheets credential on **Append DLQ Row** (`dlq` tab, header: ts, lead_id, agent, node, reason, error, replayable, execution_url, snapshot) · Telegram credential on **Send Alert** · env `TELEGRAM_ALERT_CHAT_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID`.",
+        "height": 480,
+        "width": 470
+      },
+      "id": "sticky-dlq",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-60, -360]
+    },
+    {
+      "parameters": {},
+      "id": "receive-dlq",
+      "name": "Receive",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [-60, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Defensive classification of the caller by payload shape.\n// A) 00 error handler: { dlq_agent, dlq_node, dlq_error, dlq_execution_url, lead }\n// B) 01 payload reject: { ok:false, http_status, reason, raw_sample? } — no lead exists yet\n// C) 01 contract-invalid: full lead + _contract_ok:false + _contract_errors\n// D) 02 repair exhausted: lead + _errors, qualification NOT yet merged (intent null)\n// E) 04 repair exhausted: lead + _errors, qualification filled\nconst j = $json;\nlet agent, node, reason, error, lead = null, execUrl = '';\n\nif (j.dlq_agent) { // A\n  agent = j.dlq_agent;\n  node = j.dlq_node ?? 'unknown';\n  reason = 'workflow_error';\n  error = j.dlq_error ?? 'unknown';\n  lead = j.lead ?? null;\n  execUrl = j.dlq_execution_url ?? '';\n} else if (Array.isArray(j._contract_errors)) { // C\n  agent = '01-intake';\n  node = 'Validate Lead Contract';\n  reason = 'contract_invalid';\n  error = j._contract_errors.join('; ');\n  const { _contract_ok, _contract_errors, ...rest } = j;\n  lead = rest;\n} else if (Array.isArray(j._errors)) { // D / E\n  const isQualifier = !j.qualification || j.qualification.intent === null;\n  agent = isQualifier ? '02-qualifier' : '04-drafter';\n  node = 'Validate LLM Output';\n  reason = 'llm_repair_exhausted';\n  error = j._errors.join('; ');\n  const { _valid, _errors, _raw, _qual_attempt, _draft_attempt, _is_vip, ...rest } = j;\n  lead = rest;\n} else if (j.ok === false && j.reason) { // B\n  agent = '01-intake';\n  node = 'Verify & Parse';\n  reason = j.reason;\n  error = 'payload rejected before lead creation; raw sample: ' + ((j.raw_sample ?? '(none)').toString().slice(0, 400));\n} else {\n  agent = 'unknown';\n  node = 'unknown';\n  reason = 'unclassified';\n  error = JSON.stringify(j).slice(0, 500);\n}\n\nconst snapshotFull = lead ? JSON.stringify(lead) : '';\nconst snapshot = snapshotFull.length > 45000 ? snapshotFull.slice(0, 45000) + '…TRUNCATED' : snapshotFull;\n\nconst row = {\n  ts: new Date().toISOString(),\n  lead_id: lead?.lead_id ?? 'n/a',\n  agent,\n  node,\n  reason,\n  error: String(error).slice(0, 1000),\n  replayable: !!(lead && lead.message?.body),\n  execution_url: execUrl.startsWith('http') ? execUrl : '',\n  snapshot\n};\n\n// Telegram: plain text, markdown chars stripped (the M6 lesson — one\n// unbalanced * in an error message and the alert itself fails).\nconst clean = (s) => String(s ?? '').replace(/[*_`\\[\\]]/g, ' ');\nconst alert = [\n  `🚨 DLQ: ${clean(agent)}`,\n  `node: ${clean(node)}`,\n  `reason: ${clean(reason).replace(/_/g, ' ')}`,\n  `lead: ${row.lead_id}`,\n  clean(error).slice(0, 300),\n  row.execution_url\n].filter(Boolean).join('\\n');\n\nreturn [{ json: { _row: row, _alert_text: alert } }];"
+      },
+      "id": "build-row-dlq",
+      "name": "Build DLQ Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [160, 220]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEETS_SPREADSHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "dlq",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ts": "={{ $json._row.ts }}",
+            "lead_id": "={{ $json._row.lead_id }}",
+            "agent": "={{ $json._row.agent }}",
+            "node": "={{ $json._row.node }}",
+            "reason": "={{ $json._row.reason }}",
+            "error": "={{ $json._row.error }}",
+            "replayable": "={{ $json._row.replayable }}",
+            "execution_url": "={{ $json._row.execution_url }}",
+            "snapshot": "={{ $json._row.snapshot }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "append-dlq",
+      "name": "Append DLQ Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [380, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_ALERT_CHAT_ID }}",
+        "text": "={{ $('Build DLQ Row').first().json._alert_text }}",
+        "additionalFields": {}
+      },
+      "id": "alert-dlq",
+      "name": "Send Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [600, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Last line of defense against SILENT loss: if BOTH the sheet append and\n// the Telegram alert failed, throw — the failed execution in the n8n list\n// is itself the alarm. (Bounded: see sticky note re loop protection.)\nconst sheetsOut = $('Append DLQ Row').first().json ?? {};\nconst tgOut = $json ?? {};\nconst sheetsFailed = !!sheetsOut.error;\nconst tgFailed = !!tgOut.error && !tgOut.message_id;\nif (sheetsFailed && tgFailed) {\n  throw new Error('DLQ TOTAL FAILURE: both Sheets and Telegram unreachable. Row: ' + JSON.stringify($('Build DLQ Row').first().json._row).slice(0, 500));\n}\nreturn [{ json: { logged: true, sheets_ok: !sheetsFailed, telegram_ok: !tgFailed, lead_id: $('Build DLQ Row').first().json._row.lead_id } }];"
+      },
+      "id": "verify-dlq",
+      "name": "Verify Logged",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [820, 220]
+    },
+    {
+      "parameters": {},
+      "id": "done-dlq",
+      "name": "Done",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1040, 220]
+    }
+  ],
+  "connections": {
+    "Receive": {
+      "main": [[{ "node": "Build DLQ Row", "type": "main", "index": 0 }]]
+    },
+    "Build DLQ Row": {
+      "main": [[{ "node": "Append DLQ Row", "type": "main", "index": 0 }]]
+    },
+    "Append DLQ Row": {
+      "main": [[{ "node": "Send Alert", "type": "main", "index": 0 }]]
+    },
+    "Send Alert": {
+      "main": [[{ "node": "Verify Logged", "type": "main", "index": 0 }]]
+    },
+    "Verify Logged": {
+      "main": [[{ "node": "Done", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false }
+}

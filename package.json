@@ -1,0 +1,20 @@
+{
+  "name": "leadflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-agent lead processing pipeline on n8n — eval-tested, shadow-mode validated, with DLQ error handling.",
+  "scripts": {
+    "validate": "node schema/validate.js",
+    "webhook:test": "node scripts/send-test-webhook.js",
+    "test:sim": "node scripts/simulate-intake.test.js && node scripts/simulate-qualifier.test.js && node scripts/simulate-enrichment.test.js && node scripts/simulate-drafter.test.js && node scripts/simulate-eval.test.js && node scripts/simulate-router.test.js && node scripts/simulate-dlq.test.js && node scripts/simulate-metrics.test.js && node scripts/simulate-node.test.js",
+    "eval": "node eval/run.js",
+    "eval:smoke": "node eval/run.js --limit 5",
+    "bench": "node scripts/benchmark.js",
+    "bench:smoke": "node scripts/benchmark.js --limit 20",
+    "bench:gen": "node scripts/generate-synthetic-leads.js"
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  }
+}

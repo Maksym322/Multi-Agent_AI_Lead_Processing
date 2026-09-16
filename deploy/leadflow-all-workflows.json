@@ -1,0 +1,3357 @@
+[
+  {
+    "name": "LeadFlow · 00 Error Handler",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 00 Error Handler (global)\n\nCatches ANY unhandled error in the pipeline workflows, recovers the last lead snapshot from the failed execution via the n8n API, and hands off to **07 DLQ Handoff** (row + alert).\n\n**⚠ Setup after import (required):**\n1. In EACH pipeline workflow (01–05, 90): Settings → **Error Workflow** → select `LeadFlow · 00 Error Handler`. (Instance-specific, can't ship in exports.)\n2. Open **Execute DLQ Handoff** → select `LeadFlow · 07 DLQ Handoff` in the dropdown\n3. Env: `N8N_BASE_URL`, `N8N_API_KEY` (Settings → API) — used to fetch execution data for the snapshot. Without it, DLQ rows still land, just without the lead snapshot.\n\nThe DLQ call is continue-on-error: if the DLQ workflow itself is broken, this handler still completes and the failed executions remain visible — bounded, never a cascade.",
+          "height": 460,
+          "width": 470
+        },
+        "id": "sticky-eh",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          -340
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "error-trigger-eh",
+        "name": "Error Trigger",
+        "type": "n8n-nodes-base.errorTrigger",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "method": "GET",
+          "url": "={{ ($env.N8N_BASE_URL || 'http://localhost:5678').replace(/\\/$/, '') }}/api/v1/executions/{{ $json.execution.id }}?includeData=true",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-N8N-API-KEY",
+                "value": "={{ $env.N8N_API_KEY }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 10000
+          }
+        },
+        "id": "fetch-exec-eh",
+        "name": "Fetch Execution",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          160,
+          220
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Walk the failed execution's runData for the freshest lead-shaped json\n// (schema_version + lead_id). Meta keys (_...) are stripped from the\n// snapshot. If the API call failed or nothing lead-shaped exists, the DLQ\n// row simply carries no snapshot — still logged, still alerted.\nconst trigger = $('Error Trigger').first().json;\nconst exec = $json;\nlet lead = null;\ntry {\n  const runData = exec?.data?.resultData?.runData ?? {};\n  let best = null;\n  let bestTime = -1;\n  for (const runs of Object.values(runData)) {\n    for (const run of runs ?? []) {\n      const items = run?.data?.main?.[0] ?? [];\n      for (const it of items) {\n        const js = it?.json;\n        if (js && js.schema_version && js.lead_id && (run.startTime ?? 0) >= bestTime) {\n          bestTime = run.startTime ?? 0;\n          best = js;\n        }\n      }\n    }\n  }\n  if (best) {\n    const clean = {};\n    for (const [k, v] of Object.entries(best)) if (!k.startsWith('_')) clean[k] = v;\n    lead = clean;\n  }\n} catch (e) { /* snapshot stays null */ }\n\nreturn [{ json: {\n  dlq_agent: trigger.workflow?.name ?? 'unknown workflow',\n  dlq_node: trigger.execution?.lastNodeExecuted ?? 'unknown',\n  dlq_error: trigger.execution?.error?.message ?? 'unknown error',\n  dlq_execution_url: trigger.execution?.url ?? '',\n  lead\n} }];"
+        },
+        "id": "extract-snap-eh",
+        "name": "Extract Lead Snapshot",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          380,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF07dlqhandoff00",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "exec-dlq-eh",
+        "name": "Execute DLQ Handoff",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          600,
+          220
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {},
+        "id": "done-eh",
+        "name": "Done",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          820,
+          220
+        ]
+      }
+    ],
+    "connections": {
+      "Error Trigger": {
+        "main": [
+          [
+            {
+              "node": "Fetch Execution",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Fetch Execution": {
+        "main": [
+          [
+            {
+              "node": "Extract Lead Snapshot",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Extract Lead Snapshot": {
+        "main": [
+          [
+            {
+              "node": "Execute DLQ Handoff",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Execute DLQ Handoff": {
+        "main": [
+          [
+            {
+              "node": "Done",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF00errorhandler",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 01 Intake",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 01 Intake\n\n**Purpose:** two channels (Gmail, HMAC-signed webhook) → one schema-valid lead object → handoff to 02 Qualifier.\n\n**Input contract (webhook POST body):**\n`{ \"email\": \"\", \"name\": \"\", \"subject\": \"\", \"body\": \"required non-empty\" }`\n\n**Output contract:** lead per `schema/lead.schema.json` v1.0 — both channels produce identical shape because they share the same Init Lead node.\n\n**Setup after import:**\n1. Assign Gmail OAuth2 credential to Gmail Trigger\n2. Env: `WEBHOOK_HMAC_SECRET`, `WEBHOOK_MAX_PAYLOAD_KB`, `WEBHOOK_RATE_LIMIT_PER_MIN`\n3. Activate workflow (static-data rate limit only works in production executions)\n\nTest: `npm run webhook:test` (see docs/intake.md)",
+          "height": 420,
+          "width": 440
+        },
+        "id": "sticky-overview",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -40,
+          -260
+        ]
+      },
+      {
+        "parameters": {
+          "content": "### Security gate\n\n1. **Soft rate limit** — sliding 60s window in workflow static data (best-effort; the hard limit belongs at your reverse proxy / Cloudflare)\n2. **Payload size cap** — `WEBHOOK_MAX_PAYLOAD_KB` (n8n's own hard cap: `N8N_PAYLOAD_SIZE_MAX`)\n3. **HMAC-SHA256** over the RAW request body, timing-safe compare vs `x-leadflow-signature` header (`sha256=<hex>` or bare hex)\n4. Unsigned/invalid → **401**, never processed\n5. Valid signature but malformed JSON → **400 + DLQ**, never a crash",
+          "height": 320,
+          "width": 380,
+          "color": 3
+        },
+        "id": "sticky-security",
+        "name": "Sticky Note1",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          440,
+          -260
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "leadflow-intake",
+          "responseMode": "responseNode",
+          "options": {
+            "rawBody": true
+          }
+        },
+        "id": "webhook-intake",
+        "name": "Webhook Intake",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 1.1,
+        "position": [
+          -40,
+          220
+        ],
+        "webhookId": "leadflow-intake"
+      },
+      {
+        "parameters": {
+          "mode": "binaryToJson",
+          "destinationKey": "raw_body",
+          "options": {
+            "encoding": "utf-8",
+            "jsonParse": false,
+            "keepSource": true,
+            "setAllData": false
+          }
+        },
+        "id": "extract-raw-body",
+        "name": "Extract Raw Body",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "typeVersion": 1,
+        "position": [
+          180,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "action": "hmac",
+          "type": "SHA256",
+          "value": "={{ $json.raw_body }}",
+          "dataPropertyName": "computed_signature",
+          "secret": "={{ $env.WEBHOOK_HMAC_SECRET }}"
+        },
+        "id": "compute-hmac",
+        "name": "Compute HMAC",
+        "type": "n8n-nodes-base.crypto",
+        "typeVersion": 1,
+        "position": [
+          380,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "action": "hash",
+          "type": "SHA256",
+          "value": "={{ $json.raw_body }}",
+          "dataPropertyName": "payload_hash"
+        },
+        "id": "hash-payload",
+        "name": "Hash Payload",
+        "type": "n8n-nodes-base.crypto",
+        "typeVersion": 1,
+        "position": [
+          580,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Runs once per webhook call (single item pipeline).\n// Order of checks: rate limit -> size cap -> HMAC -> JSON parse -> shape.\nconst wh = $('Webhook Intake').first().json;\nconst headers = wh.headers ?? {};\nconst raw = ($json.raw_body ?? '').toString();\nconst computed = ($json.computed_signature ?? '').toString().toLowerCase();\n\nconst maxKb = parseInt($env.WEBHOOK_MAX_PAYLOAD_KB || '64', 10);\nconst limitPerMin = parseInt($env.WEBHOOK_RATE_LIMIT_PER_MIN || '60', 10);\n\n// --- 1. soft rate limit: sliding 60s window in workflow static data ---\n// Persists only for PRODUCTION executions; writes are best-effort under\n// concurrency. This is a tripwire, not a fortress — the hard limit\n// belongs at the reverse proxy (see docs/intake.md).\nconst sd = $getWorkflowStaticData('global');\nconst now = Date.now();\nif (!sd.rl || now - sd.rl.start > 60000) sd.rl = { start: now, count: 0 };\nsd.rl.count += 1;\nif (sd.rl.count > limitPerMin) {\n  return [{ json: { ok: false, http_status: 429, reason: 'rate_limited' } }];\n}\n\n// --- 2. payload size cap (char count ~ bytes; exact cap = N8N_PAYLOAD_SIZE_MAX) ---\nif (raw.length > maxKb * 1024) {\n  return [{ json: { ok: false, http_status: 400, reason: 'payload_too_large' } }];\n}\n\n// --- 3. HMAC-SHA256 verification, timing-safe compare (plain JS: the Code\n// node sandbox blocks require('crypto') by default, so no timingSafeEqual) ---\nlet sig = (headers['x-leadflow-signature'] ?? '').toString().trim().toLowerCase();\nif (sig.startsWith('sha256=')) sig = sig.slice(7);\nfunction timingSafeEqual(a, b) {\n  if (a.length !== b.length) return false; // HMAC hex is fixed-length; leaks nothing useful\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\nif (!sig || !computed || !timingSafeEqual(sig, computed)) {\n  return [{ json: { ok: false, http_status: 401, reason: 'invalid_signature' } }];\n}\n\n// --- 4. parse (signature already proven: sender knows the secret) ---\nlet payload;\ntry {\n  payload = JSON.parse(raw);\n} catch (e) {\n  return [{ json: { ok: false, http_status: 400, reason: 'malformed_json', raw_sample: raw.slice(0, 500) } }];\n}\n\n// --- 5. minimal shape check: body is the only hard-required field ---\nif (typeof payload !== 'object' || payload === null || Array.isArray(payload) ||\n    typeof payload.body !== 'string' || payload.body.trim() === '') {\n  return [{ json: { ok: false, http_status: 400, reason: 'missing_required_field_body', raw_sample: raw.slice(0, 500) } }];\n}\n\nreturn [{ json: {\n  ok: true,\n  http_status: 202,\n  channel: 'webhook',\n  raw_ref: 'sha256:' + ($json.payload_hash ?? ''),\n  email: (payload.email ?? '').toString(),\n  name: (payload.name ?? '').toString(),\n  subject: (payload.subject ?? '').toString(),\n  body: payload.body.toString()\n} }];"
+        },
+        "id": "verify-and-parse",
+        "name": "Verify & Parse",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          780,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "boolean": [
+              {
+                "value1": "={{ $json.ok }}",
+                "value2": true
+              }
+            ]
+          }
+        },
+        "id": "if-authorized",
+        "name": "Authorized?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          1000,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "number": [
+              {
+                "value1": "={{ $json.http_status }}",
+                "operation": "equal",
+                "value2": 400
+              }
+            ]
+          }
+        },
+        "id": "if-malformed",
+        "name": "Malformed?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          1220,
+          400
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF07dlqhandoff00",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "dlq-stub-payload",
+        "name": "DLQ Handoff (payload)",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          1440,
+          320
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "text",
+          "responseBody": "={{ JSON.stringify({ error: $json.reason }) }}",
+          "options": {
+            "responseCode": 400,
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "content-type",
+                  "value": "application/json"
+                }
+              ]
+            }
+          }
+        },
+        "id": "respond-400",
+        "name": "Respond 400 Bad Request",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1660,
+          320
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "text",
+          "responseBody": "={{ JSON.stringify({ error: $json.reason }) }}",
+          "options": {
+            "responseCode": "={{ $json.http_status }}",
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "content-type",
+                  "value": "application/json"
+                }
+              ]
+            }
+          }
+        },
+        "id": "respond-reject",
+        "name": "Respond Reject",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1440,
+          500
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "text",
+          "responseBody": "={{ JSON.stringify({ status: 'accepted' }) }}",
+          "options": {
+            "responseCode": 202,
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "content-type",
+                  "value": "application/json"
+                }
+              ]
+            }
+          }
+        },
+        "id": "respond-202",
+        "name": "Respond 202 Accepted",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1220,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "pollTimes": {
+            "item": [
+              {
+                "mode": "everyMinute"
+              }
+            ]
+          },
+          "simple": false,
+          "filters": {},
+          "options": {}
+        },
+        "id": "gmail-trigger",
+        "name": "Gmail Trigger",
+        "type": "n8n-nodes-base.gmailTrigger",
+        "typeVersion": 1,
+        "position": [
+          780,
+          -60
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Gmail Trigger payload shapes vary by n8n version and 'simple' setting —\n// extract defensively rather than trusting one layout.\nconst j = $json;\n\nfunction stripHtml(h) {\n  return (h || '')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ')\n    .replace(/&amp;/gi, '&')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction parseAddr(str) {\n  // \"Ivan Petrenko <ivan@gmail.com>\" | \"ivan@gmail.com\"\n  const m = /<([^>]+)>/.exec(str || '');\n  if (m) {\n    return { email: m[1].trim(), name: (str.replace(m[0], '').trim().replace(/^\"|\"$/g, '')) };\n  }\n  return { email: (str || '').trim(), name: '' };\n}\n\nlet email = '';\nlet name = '';\nconst f = j.from;\nif (f && typeof f === 'object') {\n  const v = Array.isArray(f.value) ? f.value[0] : f;\n  email = v?.address ?? '';\n  name = v?.name ?? '';\n  if (!email && typeof f.text === 'string') ({ email, name } = parseAddr(f.text));\n} else if (typeof f === 'string') {\n  ({ email, name } = parseAddr(f));\n}\n\nconst subject = (j.subject ?? j.Subject ?? '').toString();\n// pick first NON-EMPTY candidate ('' is falsy but not nullish — ?? alone is a trap here)\nconst firstNonEmpty = (...vals) => vals.map(v => (v ?? '').toString().trim()).find(v => v !== '') ?? '';\nconst body = firstNonEmpty(j.text, j.textPlain, stripHtml(j.html), j.snippet);\nconst rawRef = (j.id ?? j.messageId ?? (j.headers && j.headers['message-id']) ?? ('gmail-' + Date.now())).toString();\n\nreturn [{ json: {\n  channel: 'gmail',\n  raw_ref: rawRef,\n  email: email.toLowerCase().trim(),\n  name: name.trim(),\n  subject,\n  body\n} }];"
+        },
+        "id": "normalize-gmail",
+        "name": "Normalize Gmail",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1000,
+          -60
+        ]
+      },
+      {
+        "parameters": {
+          "action": "generate",
+          "dataPropertyName": "lead_id",
+          "encodingType": "uuid"
+        },
+        "id": "generate-lead-id",
+        "name": "Generate Lead ID",
+        "type": "n8n-nodes-base.crypto",
+        "typeVersion": 1,
+        "position": [
+          1460,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "mode": "raw",
+          "jsonOutput": "={{ {\n  \"schema_version\": \"1.0\",\n  \"lead_id\": $json.lead_id,\n  \"received_at\": $now.toUTC().toISO(),\n  \"source\": {\n    \"channel\": $json.channel,\n    \"raw_ref\": $json.raw_ref\n  },\n  \"contact\": {\n    \"email\": ($json.email ?? \"\").toLowerCase().trim(),\n    \"name\": ($json.name ?? \"\").trim()\n  },\n  \"message\": {\n    \"subject\": $json.subject ?? \"\",\n    \"body\": $json.body,\n    \"language\": \"unknown\"\n  },\n  \"qualification\": {\n    \"is_lead\": null,\n    \"intent\": null,\n    \"urgency\": null,\n    \"product_interest\": [],\n    \"confidence\": 0\n  },\n  \"enrichment\": {\n    \"is_customer\": false,\n    \"orders_count\": 0,\n    \"ltv\": 0,\n    \"last_order_at\": null,\n    \"tags\": []\n  },\n  \"draft\": {\n    \"reply_text\": \"\",\n    \"send_confidence\": 0,\n    \"guardrail_flags\": []\n  },\n  \"routing\": {\n    \"decision\": null,\n    \"decided_by\": null,\n    \"resolved_at\": null\n  },\n  \"pipeline\": {\n    \"errors\": [],\n    \"retries\": 0,\n    \"duration_ms\": 0\n  }\n} }}",
+          "options": {}
+        },
+        "id": "init-lead",
+        "name": "Init Lead",
+        "type": "n8n-nodes-base.set",
+        "typeVersion": 3.4,
+        "position": [
+          1680,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Lightweight contract gate inside n8n. The AUTHORITATIVE validation is\n// ajv against schema/lead.schema.json in the repo (npm run validate) —\n// this catches wiring mistakes at runtime without importing ajv into n8n.\nconst lead = $json;\nconst errors = [];\nconst isStr = (v) => typeof v === 'string';\n\nif (lead.schema_version !== '1.0') errors.push('schema_version');\nif (!isStr(lead.lead_id) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lead.lead_id)) errors.push('lead_id');\nif (!isStr(lead.received_at) || isNaN(Date.parse(lead.received_at))) errors.push('received_at');\nif (!['gmail', 'webhook'].includes(lead.source?.channel)) errors.push('source.channel');\nif (!isStr(lead.source?.raw_ref) || !lead.source.raw_ref) errors.push('source.raw_ref');\nif (!isStr(lead.contact?.email)) errors.push('contact.email');\nif (!isStr(lead.contact?.name)) errors.push('contact.name');\nif (!isStr(lead.message?.subject)) errors.push('message.subject');\nif (!isStr(lead.message?.body) || !lead.message.body) errors.push('message.body');\nif (!['uk', 'ru', 'en', 'unknown'].includes(lead.message?.language)) errors.push('message.language');\nif (!Array.isArray(lead.pipeline?.errors) || typeof lead.pipeline?.retries !== 'number') errors.push('pipeline');\n\nreturn [{ json: { ...lead, _contract_ok: errors.length === 0, _contract_errors: errors } }];"
+        },
+        "id": "validate-lead-contract",
+        "name": "Validate Lead Contract",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1900,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "boolean": [
+              {
+                "value1": "={{ $json._contract_ok }}",
+                "value2": true
+              }
+            ]
+          }
+        },
+        "id": "if-contract-valid",
+        "name": "Contract Valid?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          2120,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const { _contract_ok, _contract_errors, ...lead } = $json;\nreturn [{ json: lead }];"
+        },
+        "id": "strip-meta",
+        "name": "Strip Meta",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2340,
+          40
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "handoff-qualifier",
+        "name": "Handoff → 02 Qualifier (M2)",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          2560,
+          40
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF07dlqhandoff00",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "dlq-stub-contract",
+        "name": "DLQ Handoff (contract)",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          2340,
+          220
+        ]
+      }
+    ],
+    "connections": {
+      "Webhook Intake": {
+        "main": [
+          [
+            {
+              "node": "Extract Raw Body",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Extract Raw Body": {
+        "main": [
+          [
+            {
+              "node": "Compute HMAC",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Compute HMAC": {
+        "main": [
+          [
+            {
+              "node": "Hash Payload",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Hash Payload": {
+        "main": [
+          [
+            {
+              "node": "Verify & Parse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Verify & Parse": {
+        "main": [
+          [
+            {
+              "node": "Authorized?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Authorized?": {
+        "main": [
+          [
+            {
+              "node": "Respond 202 Accepted",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Malformed?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Malformed?": {
+        "main": [
+          [
+            {
+              "node": "DLQ Handoff (payload)",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond Reject",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Respond 202 Accepted": {
+        "main": [
+          [
+            {
+              "node": "Generate Lead ID",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Gmail Trigger": {
+        "main": [
+          [
+            {
+              "node": "Normalize Gmail",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Normalize Gmail": {
+        "main": [
+          [
+            {
+              "node": "Generate Lead ID",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Generate Lead ID": {
+        "main": [
+          [
+            {
+              "node": "Init Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Init Lead": {
+        "main": [
+          [
+            {
+              "node": "Validate Lead Contract",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate Lead Contract": {
+        "main": [
+          [
+            {
+              "node": "Contract Valid?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Contract Valid?": {
+        "main": [
+          [
+            {
+              "node": "Strip Meta",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "DLQ Handoff (contract)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Strip Meta": {
+        "main": [
+          [
+            {
+              "node": "Handoff → 02 Qualifier (M2)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DLQ Handoff (payload)": {
+        "main": [
+          [
+            {
+              "node": "Respond 400 Bad Request",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF01intake000000",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 02 Qualifier",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 02 Qualifier\n\n**Purpose:** fill `qualification.*` + detect `message.language` via LLM, with schema-enforced structured output.\n\n**Input contract:** schema-valid lead from 01 Intake (language = \"unknown\").\n\n**Output contract:** lead with `qualification.*` filled, `message.language` detected, `pipeline.retries` incremented by repair attempts. Spam → `routing.decision = \"discard\"` (short-circuit, decided_by = \"gate\").\n\n**Namespace exception (documented):** Qualifier is the designated writer of `message.language` — detection happens here, not at intake.\n\n**Setup after import:**\n1. Create an *Anthropic API* credential, assign it to **Call LLM** (predefined credential type on the HTTP Request node)\n2. Env: `LLM_MODEL` (defaults to claude-sonnet-4-6)\n3. Called via Execute Sub-workflow from the orchestrator; for manual testing, pin a sample lead on the trigger",
+          "height": 420,
+          "width": 460
+        },
+        "id": "sticky-overview-q",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          -320
+        ]
+      },
+      {
+        "parameters": {
+          "content": "### Repair loop (→ M9 community node)\n\n`Validate LLM Output` implements the llm-guard pattern:\n\nparse → schema-check → on failure, feed the **exact validation errors + previous raw response** back into the prompt → retry.\n\nMax 2 repair retries (3 LLM calls total), then DLQ. Every error message is written to be actionable by the model (\"intent \\\"buy\\\" not in [purchase, support, ...]\"), because the error text IS the repair prompt.\n\nThis logic gets extracted verbatim into `n8n-nodes-llm-guard` in M9 — dogfooded here first.\n\nHTTP-level failures (429/500/timeout) are separate: node-level retry ×3 with backoff wait; final failure escalates to the global error handler (M7).",
+          "height": 400,
+          "width": 420,
+          "color": 4
+        },
+        "id": "sticky-repair-q",
+        "name": "Sticky Note1",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          440,
+          -320
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "receive-lead-q",
+        "name": "Receive Lead",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          200
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Entry shape: lead object, optionally carrying _qual_attempt / _feedback\n// meta (present only on repair-loop iterations).\nconst { _qual_attempt = 0, _feedback = null, ...lead } = $json;\n\nconst SYSTEM = `You are the lead-qualification agent for a Ukrainian sneaker e-commerce store.\nAnalyze one inbound message and return ONLY a JSON object — no prose, no markdown fences.\n\nRequired JSON shape:\n{\n  \"is_lead\": boolean,\n  \"intent\": \"purchase\" | \"support\" | \"wholesale\" | \"spam\" | \"other\",\n  \"urgency\": \"low\" | \"med\" | \"high\",\n  \"product_interest\": string[],\n  \"confidence\": number,\n  \"language\": \"uk\" | \"ru\" | \"en\" | \"unknown\"\n}\n\nRules:\n- intent=purchase: wants to buy / asks availability, size, price, or delivery of a product.\n- intent=support: existing order issues — returns, exchanges, tracking, complaints.\n- intent=wholesale: bulk or B2B inquiries.\n- intent=spam: unsolicited promotion, SEO/marketing offers, crypto, mass mail. Spam implies is_lead=false.\n- intent=other: real human message that fits none of the above.\n- urgency=high: explicit time pressure or purchase-ready signals (\\\"сьогодні\\\", \\\"срочно\\\", \\\"ready to pay now\\\").\n- urgency=med: concrete product question without time pressure.\n- urgency=low: vague or general interest.\n- product_interest: product mentions close to verbatim, e.g. \\\"Jordan 4 Thunder EU43\\\"; [] if none.\n- language: detect from the BODY, not the subject. If mixed, pick the dominant one. Use \\\"unknown\\\" only if truly undecidable.\n- confidence: 0..1 over intent+urgency combined. Below 0.5 means you are guessing — be honest; low confidence routes to a human, a wrong confident answer reaches a customer.`;\n\nlet user = `Channel: ${lead.source?.channel}\\nSubject: ${lead.message?.subject || '(none)'}\\nBody:\\n${lead.message?.body}`;\n\nif (_feedback) {\n  user += `\\n\\n--- REPAIR INSTRUCTIONS ---\\nYour previous response failed validation.\\nErrors: ${_feedback.errors.join('; ')}\\nYour previous response was:\\n${(_feedback.previous_raw || '').slice(0, 1200)}\\nReturn ONLY the corrected JSON object.`;\n}\n\nreturn [{ json: { ...lead, _qual_attempt, _system: SYSTEM, _user: user } }];"
+        },
+        "id": "build-prompt-q",
+        "name": "Build Prompt",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          160,
+          200
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.anthropic.com/v1/messages",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "anthropicApi",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ model: $env.LLM_MODEL || 'claude-sonnet-4-6', max_tokens: 1024, temperature: 0, system: $json._system, messages: [{ role: 'user', content: $json._user }] }) }}",
+          "options": {
+            "timeout": 60000
+          }
+        },
+        "id": "call-llm-q",
+        "name": "Call LLM",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          380,
+          200
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 3000
+      },
+      {
+        "parameters": {
+          "jsCode": "// llm-guard pattern (extracted into the M9 community node later):\n// parse -> schema-check -> on failure emit PRECISE, ACTIONABLE errors,\n// because the error text is injected into the repair prompt verbatim.\nconst resp = $json;\nconst built = $('Build Prompt').first().json;\nconst { _system, _user, _qual_attempt = 0, _feedback, ...lead } = built;\n\nconst raw = (resp.content?.[0]?.text ?? '').toString();\nconst errors = [];\nlet q = null;\n\n// tolerate fences / preamble: take the outermost {...}\nlet candidate = raw.trim().replace(/^```(json)?/i, '').replace(/```$/, '').trim();\nconst start = candidate.indexOf('{');\nconst end = candidate.lastIndexOf('}');\nif (start === -1 || end === -1 || end <= start) {\n  errors.push('no JSON object found in response');\n} else {\n  candidate = candidate.slice(start, end + 1);\n  try { q = JSON.parse(candidate); }\n  catch (e) { errors.push('invalid JSON: ' + e.message); }\n}\n\nif (q) {\n  if (typeof q.is_lead !== 'boolean') errors.push('is_lead must be a boolean (true/false, not a string)');\n  if (!['purchase', 'support', 'wholesale', 'spam', 'other'].includes(q.intent)) errors.push(`intent \"${q.intent}\" not in [purchase, support, wholesale, spam, other]`);\n  if (!['low', 'med', 'high'].includes(q.urgency)) errors.push(`urgency \"${q.urgency}\" not in [low, med, high]`);\n  if (typeof q.product_interest === 'string') q.product_interest = [q.product_interest]; // lenient coercion, logged by shape\n  if (!Array.isArray(q.product_interest) || q.product_interest.some((x) => typeof x !== 'string')) errors.push('product_interest must be an array of strings');\n  if (typeof q.confidence !== 'number' || Number.isNaN(q.confidence) || q.confidence < 0 || q.confidence > 1) errors.push('confidence must be a number between 0 and 1');\n  if (!['uk', 'ru', 'en', 'unknown'].includes(q.language)) errors.push(`language \"${q.language}\" not in [uk, ru, en, unknown]`);\n  if (q.intent === 'spam' && q.is_lead !== false) errors.push('intent=spam requires is_lead=false');\n}\n\nif (errors.length) {\n  return [{ json: { ...lead, _valid: false, _qual_attempt, _errors: errors, _raw: raw } }];\n}\n\nreturn [{ json: {\n  ...lead,\n  _valid: true,\n  _qual_attempt,\n  _qualification: {\n    is_lead: q.is_lead,\n    intent: q.intent,\n    urgency: q.urgency,\n    product_interest: q.product_interest,\n    confidence: q.confidence\n  },\n  _language: q.language\n} }];"
+        },
+        "id": "validate-llm-q",
+        "name": "Validate LLM Output",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          600,
+          200
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "boolean": [
+              {
+                "value1": "={{ $json._valid }}",
+                "value2": true
+              }
+            ]
+          }
+        },
+        "id": "if-valid-q",
+        "name": "Output Valid?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          820,
+          200
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const { _valid, _qual_attempt = 0, _qualification, _language, _errors, _raw, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  message: { ...lead.message, language: _language },\n  qualification: _qualification,\n  pipeline: { ...lead.pipeline, retries: (lead.pipeline?.retries ?? 0) + _qual_attempt }\n} }];"
+        },
+        "id": "merge-qualification-q",
+        "name": "Merge Qualification",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1040,
+          100
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "string": [
+              {
+                "value1": "={{ $json.qualification.intent }}",
+                "value2": "spam"
+              }
+            ]
+          }
+        },
+        "id": "if-spam-q",
+        "name": "Spam?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          1260,
+          100
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Short-circuit: the ONE routing decision made before the Router (M6).\n// Documented gate decision — spam never reaches Enrichment/Drafter.\nconst lead = $json;\nreturn [{ json: {\n  ...lead,\n  routing: { decision: 'discard', decided_by: 'gate', resolved_at: new Date().toISOString() }\n} }];"
+        },
+        "id": "mark-discard-q",
+        "name": "Mark Discard",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1480,
+          20
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "spam-sink-q",
+        "name": "Spam Sink (short-circuit)",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          1700,
+          20
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "return-lead-q",
+        "name": "Return Lead",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          1480,
+          180
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "number": [
+              {
+                "value1": "={{ $json._qual_attempt }}",
+                "operation": "smaller",
+                "value2": 2
+              }
+            ]
+          }
+        },
+        "id": "if-retries-left-q",
+        "name": "Retries Left?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          820,
+          420
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Repair-loop iteration: bump the attempt counter and package the exact\n// validation errors + previous raw response as feedback for Build Prompt.\nconst { _valid, _errors, _raw, _qual_attempt = 0, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  _qual_attempt: _qual_attempt + 1,\n  _feedback: { errors: _errors, previous_raw: _raw }\n} }];"
+        },
+        "id": "increment-attempt-q",
+        "name": "Increment Attempt",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          600,
+          420
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF07dlqhandoff00",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "dlq-stub-q",
+        "name": "DLQ Handoff",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          1040,
+          420
+        ]
+      }
+    ],
+    "connections": {
+      "Receive Lead": {
+        "main": [
+          [
+            {
+              "node": "Build Prompt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build Prompt": {
+        "main": [
+          [
+            {
+              "node": "Call LLM",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Call LLM": {
+        "main": [
+          [
+            {
+              "node": "Validate LLM Output",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate LLM Output": {
+        "main": [
+          [
+            {
+              "node": "Output Valid?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Output Valid?": {
+        "main": [
+          [
+            {
+              "node": "Merge Qualification",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Retries Left?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Merge Qualification": {
+        "main": [
+          [
+            {
+              "node": "Spam?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Spam?": {
+        "main": [
+          [
+            {
+              "node": "Mark Discard",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Return Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Mark Discard": {
+        "main": [
+          [
+            {
+              "node": "Spam Sink (short-circuit)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Retries Left?": {
+        "main": [
+          [
+            {
+              "node": "Increment Attempt",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "DLQ Handoff",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Increment Attempt": {
+        "main": [
+          [
+            {
+              "node": "Build Prompt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF02qualifier000",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 03 Enrichment",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 03 Enrichment\n\n**Purpose:** fill `enrichment.*` from Shopify (is_customer, orders_count, ltv, last_order_at, tags) via ONE GraphQL Admin API call.\n\n**Input contract:** qualified lead from 02 (spam never reaches here — orchestrator branches on `routing.decision`).\n\n**Output contract:** lead with `enrichment` filled, OR `enrichment: null` + `pipeline.errors` entry if Shopify stayed down after backoff (degraded, not dead — Drafter treats null as unknown customer).\n\n**Why GraphQL, not the native Shopify node:** the native node covers orders/products, not customer search; and REST Admin API is legacy for new apps — GraphQL gets customer + lastOrder.createdAt in a single call.\n\n**Setup after import:**\n1. Assign Shopify Access Token credential to **Call Shopify** (scopes: read_customers, read_orders — no write)\n2. Env: `SHOPIFY_SHOP_SUBDOMAIN`, `SHOPIFY_API_VERSION` (defaults 2025-07)",
+          "height": 460,
+          "width": 460
+        },
+        "id": "sticky-overview-e",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          -380
+        ]
+      },
+      {
+        "parameters": {
+          "content": "### Failure policy: degraded > dead\n\nTwo failure sources converge on **Note Failure**:\n- HTTP node error output (timeouts, 429, 5xx)\n- 200-with-`errors[]` GraphQL responses (throttling reports as this!)\n\nBackoff: initial call + 3 retries, waiting 2s → 4s → 8s (`2^attempt`). Custom loop because n8n's node-level retry only does fixed intervals.\n\nAfter exhaustion the lead CONTINUES with `enrichment: null` and an error logged to `pipeline.errors` — a sneaker inquiry must never die because a CRM lookup was down. `pipeline.retries` counts retries (calls − 1), consistent with 02.\n\n**Unknown email = normal outcome** (`is_customer: false`), it never enters this failure path.",
+          "height": 420,
+          "width": 420,
+          "color": 5
+        },
+        "id": "sticky-failure-e",
+        "name": "Sticky Note1",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          440,
+          -380
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "receive-lead-e",
+        "name": "Receive Lead",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "string": [
+              {
+                "value1": "={{ $json.contact.email }}",
+                "operation": "isNotEmpty"
+              }
+            ]
+          }
+        },
+        "id": "if-has-email-e",
+        "name": "Has Email?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          140,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Webhook leads may arrive without an email — that's a legal lead per the\n// schema. No email = nothing to look up = clean zero enrichment.\nconst { _enr_attempt, _last_error, _gql, _q, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  _ok: true,\n  _enr_attempt: 0,\n  _enrichment: { is_customer: false, orders_count: 0, ltv: 0, last_order_at: null, tags: [] }\n} }];"
+        },
+        "id": "skip-lookup-e",
+        "name": "Skip Lookup (no email)",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          360,
+          380
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Idempotent: also the re-entry point of the backoff loop (reads\n// _enr_attempt/_last_error from json if present).\nconst { _enr_attempt = 0, _last_error = null, _gql, _q, ...lead } = $json;\n\n// Email goes into a Shopify SEARCH QUERY STRING (inside GraphQL variables,\n// so no document injection — but quotes would still break the search syntax).\nconst email = (lead.contact?.email ?? '').toLowerCase().replace(/['\"\\\\]/g, '').trim();\n\nconst GQL = `query LeadEnrichment($q: String!) {\n  customers(first: 1, query: $q) {\n    edges { node {\n      id\n      numberOfOrders\n      amountSpent { amount currencyCode }\n      tags\n      lastOrder { createdAt }\n    } }\n  }\n}`;\n\nreturn [{ json: { ...lead, _enr_attempt, _last_error, _gql: GQL, _q: `email:'${email}'` } }];"
+        },
+        "id": "build-query-e",
+        "name": "Build Shopify Query",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          360,
+          140
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "=https://{{ $env.SHOPIFY_SHOP_SUBDOMAIN }}.myshopify.com/admin/api/{{ $env.SHOPIFY_API_VERSION || '2025-07' }}/graphql.json",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "shopifyAccessTokenApi",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ query: $json._gql, variables: { q: $json._q } }) }}",
+          "options": {
+            "timeout": 20000
+          }
+        },
+        "id": "call-shopify-e",
+        "name": "Call Shopify",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          580,
+          140
+        ],
+        "onError": "continueErrorOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Shopify GraphQL returns HTTP 200 even for errors (including throttling) —\n// resp.errors[] is a failure and must feed the backoff loop, not the merge.\nconst resp = $json;\nconst built = $('Build Shopify Query').first().json;\nconst { _gql, _q, _enr_attempt = 0, _last_error, ...lead } = built;\n\nif (resp.errors?.length || !resp.data) {\n  const msg = 'GraphQL error: ' + (resp.errors?.map((e) => e.message).join('; ') ?? 'no data in response');\n  return [{ json: { ...lead, _enr_attempt, _ok: false, _fail_msg: msg } }];\n}\n\nconst edges = resp.data.customers?.edges ?? [];\nif (!edges.length) {\n  // Unknown email is a NORMAL outcome, not an error.\n  return [{ json: { ...lead, _enr_attempt, _ok: true, _enrichment: { is_customer: false, orders_count: 0, ltv: 0, last_order_at: null, tags: [] } } }];\n}\n\nconst c = edges[0].node;\nreturn [{ json: { ...lead, _enr_attempt, _ok: true, _enrichment: {\n  is_customer: true,\n  orders_count: parseInt(c.numberOfOrders ?? '0', 10) || 0,\n  ltv: parseFloat(c.amountSpent?.amount ?? '0') || 0,\n  last_order_at: c.lastOrder?.createdAt ?? null,\n  tags: Array.isArray(c.tags) ? c.tags.map(String) : []\n} } }];"
+        },
+        "id": "parse-response-e",
+        "name": "Parse Shopify Response",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          800,
+          140
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "boolean": [
+              {
+                "value1": "={{ $json._ok }}",
+                "value2": true
+              }
+            ]
+          }
+        },
+        "id": "if-lookup-ok-e",
+        "name": "Lookup OK?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          1020,
+          140
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const { _ok, _enrichment, _enr_attempt = 0, _fail_msg, _gql, _q, _last_error, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  enrichment: _enrichment,\n  pipeline: { ...lead.pipeline, retries: (lead.pipeline?.retries ?? 0) + _enr_attempt }\n} }];"
+        },
+        "id": "merge-enrichment-e",
+        "name": "Merge Enrichment",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1240,
+          220
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "return-lead-e",
+        "name": "Return Lead",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          1460,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Reached from two places: the HTTP node's ERROR OUTPUT (transport/HTTP\n// failures) and Parse's GraphQL-error path. The error item shape varies by\n// n8n version, so lead + attempt are recovered from the last Build run.\nconst built = $('Build Shopify Query').first().json;\nconst { _gql, _q, _enr_attempt = 0, _last_error, ...lead } = built;\nconst msg = (\n  $json._fail_msg ??\n  $json.error?.message ??\n  $json.error?.description ??\n  (typeof $json.error === 'string' ? $json.error : null) ??\n  'Shopify call failed (unknown error shape)'\n).toString();\nreturn [{ json: { ...lead, _enr_attempt: _enr_attempt + 1, _last_error: msg } }];"
+        },
+        "id": "note-failure-e",
+        "name": "Note Failure",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          800,
+          400
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "number": [
+              {
+                "value1": "={{ $json._enr_attempt }}",
+                "operation": "smallerEqual",
+                "value2": 3
+              }
+            ]
+          }
+        },
+        "id": "if-backoff-left-e",
+        "name": "Backoff Left?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          1020,
+          400
+        ]
+      },
+      {
+        "parameters": {
+          "amount": "={{ Math.pow(2, $json._enr_attempt) }}",
+          "unit": "seconds"
+        },
+        "id": "wait-backoff-e",
+        "name": "Wait Backoff",
+        "type": "n8n-nodes-base.wait",
+        "typeVersion": 1.1,
+        "position": [
+          580,
+          480
+        ],
+        "webhookId": "leadflow-enrichment-backoff"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Terminal failure: the lead LIVES ON with enrichment: null.\n// retries semantic = calls beyond the first (attempt counter − 1).\nconst { _enr_attempt = 0, _last_error, _gql, _q, _fail_msg, _ok, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  enrichment: null,\n  pipeline: {\n    ...lead.pipeline,\n    retries: (lead.pipeline?.retries ?? 0) + Math.max(0, _enr_attempt - 1),\n    errors: [\n      ...(lead.pipeline?.errors ?? []),\n      { agent: '03-enrichment', node: 'Call Shopify', message: (_last_error ?? 'unknown').toString(), at: new Date().toISOString() }\n    ]\n  }\n} }];"
+        },
+        "id": "degrade-enrichment-e",
+        "name": "Degrade Enrichment",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1240,
+          480
+        ]
+      }
+    ],
+    "connections": {
+      "Receive Lead": {
+        "main": [
+          [
+            {
+              "node": "Has Email?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Has Email?": {
+        "main": [
+          [
+            {
+              "node": "Build Shopify Query",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Skip Lookup (no email)",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Skip Lookup (no email)": {
+        "main": [
+          [
+            {
+              "node": "Merge Enrichment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build Shopify Query": {
+        "main": [
+          [
+            {
+              "node": "Call Shopify",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Call Shopify": {
+        "main": [
+          [
+            {
+              "node": "Parse Shopify Response",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Note Failure",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Parse Shopify Response": {
+        "main": [
+          [
+            {
+              "node": "Lookup OK?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Lookup OK?": {
+        "main": [
+          [
+            {
+              "node": "Merge Enrichment",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Note Failure",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Merge Enrichment": {
+        "main": [
+          [
+            {
+              "node": "Return Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Note Failure": {
+        "main": [
+          [
+            {
+              "node": "Backoff Left?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Backoff Left?": {
+        "main": [
+          [
+            {
+              "node": "Wait Backoff",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Degrade Enrichment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Wait Backoff": {
+        "main": [
+          [
+            {
+              "node": "Build Shopify Query",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Degrade Enrichment": {
+        "main": [
+          [
+            {
+              "node": "Return Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF03enrichment00",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 04 Drafter",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 04 Drafter\n\n**Purpose:** fill `draft.*` — a reply in the lead's language, guardrail-checked, LangFuse-logged.\n\n**Input contract:** qualified + enriched lead (enrichment may be null = degraded; drafts as new customer, never references history).\n\n**Output contract:** `draft.reply_text`, `draft.send_confidence` (FORCED to 0 if any guardrail flag), `draft.guardrail_flags`. `pipeline.retries` incremented by repair attempts.\n\n**VIP path:** `ltv ≥ VIP_LTV_THRESHOLD` (default 10000 UAH) or `vip` tag → distinct prompt block (acknowledge loyalty, priority tone).\n\n**Setup after import:**\n1. Anthropic credential on **Call LLM** (same as 02)\n2. Basic Auth credential on **Log to LangFuse**: username = LangFuse public key, password = secret key\n3. Env: `LLM_MODEL`, `DRAFT_MAX_CHARS` (800), `VIP_LTV_THRESHOLD` (10000), `LANGFUSE_HOST`",
+          "height": 440,
+          "width": 460
+        },
+        "id": "sticky-overview-d",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          -360
+        ]
+      },
+      {
+        "parameters": {
+          "content": "### Guardrails are code, not vibes\n\nThe LLM is TOLD the rules; a deterministic Code node ENFORCES them:\n\n- `discount_promise` — знижк/скидк/discount/промокод/%-off patterns\n- `unverified_stock_claim` — affirmative stock phrases (with a negation look-back window: \"не можу підтвердити наявність\" is fine)\n- `unverified_delivery_claim` — delivery verbs near time expressions\n- `language_mismatch` — script analysis: uk-specific (іїєґ) vs ru-specific (ыэъё) vs latin\n- `length_exceeded` — `DRAFT_MAX_CHARS`\n- `off_brand_tone` — emoji count / exclamations / CAPS ratio\n\nAny flag → `send_confidence = 0` → Router can never auto-send it.\n\nGuardrails FAIL SAFE: a false positive costs one human review; a false negative costs a customer-facing lie. Tuned accordingly.\n\nLangFuse logging is non-blocking (`onError: continue`) — observability must never kill a lead.",
+          "height": 480,
+          "width": 440,
+          "color": 6
+        },
+        "id": "sticky-guardrails-d",
+        "name": "Sticky Note1",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          440,
+          -400
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "receive-lead-d",
+        "name": "Receive Lead",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const { _draft_attempt = 0, _feedback = null, ...lead } = $json;\n\nconst lang = ['uk', 'ru', 'en'].includes(lead.message?.language) ? lead.message.language : 'uk';\nconst langName = { uk: 'Ukrainian', ru: 'Russian', en: 'English' }[lang];\n\nconst e = lead.enrichment;\nconst vipThreshold = parseFloat($env.VIP_LTV_THRESHOLD || '10000');\nconst isVip = !!e && ((e.ltv ?? 0) >= vipThreshold || (e.tags || []).map((t) => t.toLowerCase()).includes('vip'));\n\nlet customerBlock;\nif (!e) {\n  customerBlock = 'Customer data UNAVAILABLE (lookup failed). Treat as a new customer. Do NOT reference any order history.';\n} else if (!e.is_customer) {\n  customerBlock = 'New visitor — no purchase history.';\n} else {\n  customerBlock = `Returning customer: ${e.orders_count} orders, lifetime value ${e.ltv} UAH, tags: [${(e.tags || []).join(', ')}], last order: ${e.last_order_at ?? 'n/a'}.`;\n}\n\nconst maxChars = parseInt($env.DRAFT_MAX_CHARS || '800', 10);\nconst q = lead.qualification ?? {};\n\nconst SYSTEM = `You draft customer replies for a Ukrainian sneaker e-commerce store.\n\nHARD RULES — violations are detected by code and force human review:\n1. NEVER promise or imply discounts, promo codes, coupons, or special prices.\n2. NEVER claim an item is in stock and NEVER promise delivery dates or times — you have NO stock or logistics data. Instead, offer to check availability and reserve the pair.\n3. Reply STRICTLY in ${langName}. Every sentence.\n4. Keep the reply under ${Math.max(200, maxChars - 100)} characters.\n5. Tone: warm, competent, concrete. No hype, no ALL CAPS, at most 1 emoji, at most 2 exclamation marks.\n${isVip ? '\\nVIP CUSTOMER: open by acknowledging them as a valued returning customer, thank them for their loyalty, and signal priority handling. Warmer and more personal than standard — but still no discounts and no stock promises.' : ''}\nIntent guidance:\n- purchase: confirm interest in the specific model/size, offer to check availability + reserve, ask one clarifying question max.\n- support: lead with empathy, promise a concrete follow-up by the team, ask for the order number if not given.\n- wholesale: thank them, ask for models + target volumes, promise terms within one business day.\n- other: brief, helpful, invite them to describe what they need.\n\nOutput ONLY a JSON object, no prose, no fences:\n{\"reply_text\": \"...\", \"send_confidence\": 0.0}\n\nsend_confidence = your honest probability that this reply is safe to send WITHOUT human edits (0..1). Uncited claims, guessing, or ambiguity in the inbound message should lower it.`;\n\nlet user = `Lead context:\\n- Detected language: ${lead.message?.language}\\n- Intent: ${q.intent} | Urgency: ${q.urgency} | Qualifier confidence: ${q.confidence}\\n- Product interest: ${JSON.stringify(q.product_interest ?? [])}\\n- ${customerBlock}\\n\\nInbound message:\\nSubject: ${lead.message?.subject || '(none)'}\\nBody:\\n${lead.message?.body}`;\n\nif (_feedback) {\n  user += `\\n\\n--- REPAIR INSTRUCTIONS ---\\nYour previous response failed validation.\\nErrors: ${_feedback.errors.join('; ')}\\nYour previous response was:\\n${(_feedback.previous_raw || '').slice(0, 1200)}\\nReturn ONLY the corrected JSON object.`;\n}\n\nreturn [{ json: { ...lead, _draft_attempt, _is_vip: isVip, _system: SYSTEM, _user: user } }];"
+        },
+        "id": "build-prompt-d",
+        "name": "Build Draft Prompt",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          160,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.anthropic.com/v1/messages",
+          "authentication": "predefinedCredentialType",
+          "nodeCredentialType": "anthropicApi",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "anthropic-version",
+                "value": "2023-06-01"
+              }
+            ]
+          },
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({ model: $env.LLM_MODEL || 'claude-sonnet-4-6', max_tokens: 1024, temperature: 0.3, system: $json._system, messages: [{ role: 'user', content: $json._user }] }) }}",
+          "options": {
+            "timeout": 60000
+          }
+        },
+        "id": "call-llm-d",
+        "name": "Call LLM",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          380,
+          220
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 3000
+      },
+      {
+        "parameters": {
+          "jsCode": "// Same llm-guard pattern as 02 — structural validation only here;\n// CONTENT rules live in the deterministic Guardrail Check node.\nconst resp = $json;\nconst built = $('Build Draft Prompt').first().json;\nconst { _system, _user, _draft_attempt = 0, _feedback, _is_vip, ...lead } = built;\n\nconst raw = (resp.content?.[0]?.text ?? '').toString();\nconst errors = [];\nlet d = null;\n\nlet candidate = raw.trim().replace(/^```(json)?/i, '').replace(/```$/, '').trim();\nconst start = candidate.indexOf('{');\nconst end = candidate.lastIndexOf('}');\nif (start === -1 || end === -1 || end <= start) {\n  errors.push('no JSON object found in response');\n} else {\n  candidate = candidate.slice(start, end + 1);\n  try { d = JSON.parse(candidate); }\n  catch (e) { errors.push('invalid JSON: ' + e.message); }\n}\n\nif (d) {\n  if (typeof d.reply_text !== 'string' || d.reply_text.trim() === '') errors.push('reply_text must be a non-empty string');\n  if (typeof d.send_confidence !== 'number' || Number.isNaN(d.send_confidence) || d.send_confidence < 0 || d.send_confidence > 1) errors.push('send_confidence must be a number between 0 and 1');\n}\n\nif (errors.length) {\n  return [{ json: { ...lead, _valid: false, _draft_attempt, _is_vip, _errors: errors, _raw: raw } }];\n}\n\nreturn [{ json: {\n  ...lead,\n  _valid: true,\n  _draft_attempt,\n  _is_vip,\n  _reply: d.reply_text.trim(),\n  _llm_conf: d.send_confidence,\n  _raw: raw,\n  _usage: resp.usage ?? null\n} }];"
+        },
+        "id": "validate-draft-d",
+        "name": "Validate Draft Output",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          600,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "boolean": [
+              {
+                "value1": "={{ $json._valid }}",
+                "value2": true
+              }
+            ]
+          }
+        },
+        "id": "if-valid-d",
+        "name": "Draft Valid?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          820,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "number": [
+              {
+                "value1": "={{ $json._draft_attempt }}",
+                "operation": "smaller",
+                "value2": 2
+              }
+            ]
+          }
+        },
+        "id": "if-retries-d",
+        "name": "Retries Left?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          820,
+          440
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const { _valid, _errors, _raw, _draft_attempt = 0, _is_vip, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  _draft_attempt: _draft_attempt + 1,\n  _feedback: { errors: _errors, previous_raw: _raw }\n} }];"
+        },
+        "id": "increment-attempt-d",
+        "name": "Increment Attempt",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          600,
+          440
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF07dlqhandoff00",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "dlq-stub-d",
+        "name": "DLQ Handoff",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          1040,
+          440
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// DETERMINISTIC guardrail layer. The LLM was told the rules; this enforces\n// them. Fail-safe bias: false positive = one extra human review; false\n// negative = a customer-facing lie. Any flag forces send_confidence to 0\n// downstream (Merge Draft).\nconst j = $json;\nconst reply = j._reply;\nconst expected = j.message?.language ?? 'unknown';\nconst maxChars = parseInt($env.DRAFT_MAX_CHARS || '800', 10);\nconst flags = [];\n\n// --- discount_promise ---\nconst discountPatterns = [/знижк/i, /скидк/i, /discount/i, /промокод/i, /promo\\s*-?code/i, /купон/i, /coupon/i, /[-−]\\s?\\d{1,2}\\s?%/, /\\d{1,2}\\s?%\\s?(off|знижк|скидк)/i, /special (price|offer)/i, /акці(я|йн)/i];\nif (discountPatterns.some((re) => re.test(reply))) flags.push('discount_promise');\n\n// --- unverified_stock_claim (affirmative phrases, with negation look-back) ---\nconst stockPatterns = [/є в наявності/i, /в наявності є/i, /маємо в наявності/i, /маємо на складі/i, /есть в наличии/i, /в наличии есть/i, /имеется в наличии/i, /\\bin stock\\b/i, /\\bwe have it\\b/i, /available in (your|size)/i];\nconst negationTokens = ['не ', 'нема', 'немає', 'нет ', 'not ', \"n't \", 'no ', 'чи '];\nfunction affirmativeMatch(patterns) {\n  for (const re of patterns) {\n    const m = re.exec(reply);\n    if (!m) continue;\n    const lookback = reply.slice(Math.max(0, m.index - 25), m.index).toLowerCase();\n    if (!negationTokens.some((t) => lookback.includes(t))) return true;\n  }\n  return false;\n}\nif (affirmativeMatch(stockPatterns)) flags.push('unverified_stock_claim');\n\n// --- unverified_delivery_claim (delivery verb near a time expression) ---\nconst deliveryRe = /(достав|відправ|отправ|shipp?ing|deliver|arriv)/gi;\nconst timeRe = /(завтра|післязавтра|сьогодні|сегодня|tomorrow|today|\\d+\\s*(дн(і|я|ів|ей)?|days?|годин\\w*|час(а|ов|и)?|hours?|weeks?|тижн\\w*|недел\\w*))/i;\nlet dm;\nwhile ((dm = deliveryRe.exec(reply)) !== null) {\n  const win = reply.slice(Math.max(0, dm.index - 15), dm.index + 75);\n  const lookback = reply.slice(Math.max(0, dm.index - 25), dm.index).toLowerCase();\n  if (timeRe.test(win) && !negationTokens.some((t) => lookback.includes(t))) {\n    flags.push('unverified_delivery_claim');\n    break;\n  }\n}\n\n// --- length_exceeded ---\nif (reply.length > maxChars) flags.push('length_exceeded');\n\n// --- language_mismatch (script analysis) ---\nconst ukSpecific = (reply.match(/[іїєґІЇЄҐ]/g) || []).length;\nconst ruSpecific = (reply.match(/[ыэъёЫЭЪЁ]/g) || []).length;\n// shared-alphabet Russian markers: the bigram \\\"ии\\\" essentially never occurs\n// in Ukrainian, and standalone \\\"и\\\" as a conjunction is Russian (uk uses \\\"і\\\")\nconst ruBigrams = (reply.match(/ии/gi) || []).length + (reply.match(/\\sи\\s/g) || []).length;\nconst ruMarkers = ruSpecific + ruBigrams;\nconst cyr = (reply.match(/[\\u0400-\\u04FF]/g) || []).length;\nconst lat = (reply.match(/[a-zA-Z]/g) || []).length;\nlet mismatch = false;\nif (expected === 'en') {\n  if (cyr > lat) mismatch = true;\n} else if (expected === 'uk') {\n  if (lat > cyr * 2) mismatch = true;               // reply is basically English\n  else if (ruMarkers > 0 && ruMarkers > ukSpecific) mismatch = true; // reply is Russian\n} else if (expected === 'ru') {\n  if (lat > cyr * 2) mismatch = true;\n  else if (ukSpecific > ruMarkers) mismatch = true;\n}\n// expected 'unknown': store default (uk) is drafted; Router forces human_review anyway\nif (mismatch) flags.push('language_mismatch');\n\n// --- off_brand_tone ---\nconst emojiCount = (reply.match(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}]/gu) || []).length;\nconst exclamations = (reply.match(/!/g) || []).length;\nconst letters = reply.replace(/[^a-zA-Z\\u0400-\\u04FF]/g, '');\nconst upper = reply.replace(/[^A-Z\\u0410-\\u042F]/g, '');\nconst capsRatio = letters.length > 40 ? upper.length / letters.length : 0;\nif (emojiCount > 4 || exclamations > 3 || capsRatio > 0.3) flags.push('off_brand_tone');\n\nreturn [{ json: { ...j, _flags: flags } }];"
+        },
+        "id": "guardrail-check-d",
+        "name": "Guardrail Check",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1040,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const { _valid, _draft_attempt = 0, _is_vip, _reply, _llm_conf, _raw, _usage, _flags, _errors, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  draft: {\n    reply_text: _reply,\n    send_confidence: _flags.length ? 0 : _llm_conf,\n    guardrail_flags: _flags\n  },\n  pipeline: { ...lead.pipeline, retries: (lead.pipeline?.retries ?? 0) + _draft_attempt }\n} }];"
+        },
+        "id": "merge-draft-d",
+        "name": "Merge Draft",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1260,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Build a LangFuse ingestion batch: one trace + one generation per draft.\n// IDs are log identifiers only — Math.random uuid is fine here.\nconst lead = $json;\nconst built = $('Build Draft Prompt').first().json;\nconst val = $('Validate Draft Output').first().json;\n\nfunction uuid() {\n  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {\n    const r = (Math.random() * 16) | 0;\n    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);\n  });\n}\n\nconst ts = new Date().toISOString();\nconst traceId = uuid();\nconst model = $env.LLM_MODEL || 'claude-sonnet-4-6';\n\nconst body = { batch: [\n  {\n    id: uuid(), timestamp: ts, type: 'trace-create',\n    body: {\n      id: traceId, timestamp: ts, name: 'leadflow-drafter',\n      input: { message: lead.message, qualification: lead.qualification, enrichment: lead.enrichment },\n      output: lead.draft,\n      metadata: { lead_id: lead.lead_id, language: lead.message?.language, vip: !!built._is_vip, repair_attempts: val._draft_attempt ?? 0, guardrail_flags: lead.draft.guardrail_flags },\n      tags: ['drafter', String(lead.qualification?.intent)]\n    }\n  },\n  {\n    id: uuid(), timestamp: ts, type: 'generation-create',\n    body: {\n      id: uuid(), traceId, name: 'draft-reply', startTime: ts, model,\n      input: [{ role: 'system', content: built._system }, { role: 'user', content: built._user }],\n      output: val._raw,\n      usage: val._usage ? { input: val._usage.input_tokens, output: val._usage.output_tokens, unit: 'TOKENS' } : undefined,\n      metadata: { lead_id: lead.lead_id }\n    }\n  }\n] };\n\nreturn [{ json: { ...lead, _lf_body: body } }];"
+        },
+        "id": "prepare-langfuse-d",
+        "name": "Prepare LangFuse Event",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1480,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.LANGFUSE_HOST || 'https://cloud.langfuse.com' }}/api/public/ingestion",
+          "authentication": "genericCredentialType",
+          "genericAuthType": "httpBasicAuth",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify($json._lf_body) }}",
+          "options": {
+            "timeout": 10000
+          }
+        },
+        "id": "log-langfuse-d",
+        "name": "Log to LangFuse",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1700,
+          120
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// The LangFuse HTTP response (or its error) replaced the item json —\n// restore the merged lead. Observability must never mutate or kill a lead.\nconst { _lf_body, ...lead } = $('Prepare LangFuse Event').first().json;\nreturn [{ json: lead }];"
+        },
+        "id": "restore-lead-d",
+        "name": "Restore Lead",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1920,
+          120
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "return-lead-d",
+        "name": "Return Lead",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          2140,
+          120
+        ]
+      }
+    ],
+    "connections": {
+      "Receive Lead": {
+        "main": [
+          [
+            {
+              "node": "Build Draft Prompt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build Draft Prompt": {
+        "main": [
+          [
+            {
+              "node": "Call LLM",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Call LLM": {
+        "main": [
+          [
+            {
+              "node": "Validate Draft Output",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate Draft Output": {
+        "main": [
+          [
+            {
+              "node": "Draft Valid?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Draft Valid?": {
+        "main": [
+          [
+            {
+              "node": "Guardrail Check",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Retries Left?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Retries Left?": {
+        "main": [
+          [
+            {
+              "node": "Increment Attempt",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "DLQ Handoff",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Increment Attempt": {
+        "main": [
+          [
+            {
+              "node": "Build Draft Prompt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Guardrail Check": {
+        "main": [
+          [
+            {
+              "node": "Merge Draft",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Merge Draft": {
+        "main": [
+          [
+            {
+              "node": "Prepare LangFuse Event",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Prepare LangFuse Event": {
+        "main": [
+          [
+            {
+              "node": "Log to LangFuse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Log to LangFuse": {
+        "main": [
+          [
+            {
+              "node": "Restore Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Restore Lead": {
+        "main": [
+          [
+            {
+              "node": "Return Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF04drafter00000",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 05 Router",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 05 Router\n\n**Purpose:** final routing. Computes the gate decision (EXACT mirror of `eval/gate.js` — parity is machine-tested), applies the kill switch, and either auto-sends, sends a Telegram review card, or logs a discard.\n\n**Shadow mode = `AUTO_SEND_ENABLED=false` (default):** the gate decision is still computed and LOGGED, but everything non-spam goes to human review. The shadow sheet accumulates (gate_decision, human outcome) pairs — that data picks the threshold. Kill switch off→on requires NO workflow edit.\n\n**Setup after import:**\n1. Telegram credential on **Send Review Card**\n2. Gmail credential on **Send Reply** (send scope)\n3. Google Sheets credential on **Append Log Row** (spreadsheet needs a `shadow` tab with header row: ts, lead_id, channel, language, intent, urgency, qual_confidence, send_confidence, guardrail_flags, gate_decision, outcome, duration_ms)\n4. Env: `AUTO_SEND_ENABLED`, `AUTO_SEND_CONFIDENCE_THRESHOLD`, `TELEGRAM_REVIEW_CHAT_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID`\n5. Check **Wait for Decision** → Limit Wait Time ≈ 48h (shape varies by n8n version — verify in UI)",
+          "height": 520,
+          "width": 480
+        },
+        "id": "sticky-overview-r",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -80,
+          -420
+        ]
+      },
+      {
+        "parameters": {
+          "content": "### The Wait-node round trip\n\n1. **Prep Review Card** builds sanitized plain text (markdown chars stripped from user content — unbalanced `*_` in a customer message would 400 the Telegram API and strand the lead)\n2. **Send Review Card** posts it with 3 URL buttons pointing at `{{ $execution.resumeUrl }}?outcome=approved|edited|rejected`\n3. **Wait for Decision** pauses the execution mid-flight\n4. Tapping a button (works from a phone browser) resumes it; the query param becomes the outcome. No tap in 48h → `expired`\n\nSemantics: *approved* = draft sent as-is by human · *edited* = sent with edits · *rejected* = not usable. Agreement rate = approved / (approved+edited+rejected) per confidence bucket → `node scripts/analyze-shadow.js` recommends the threshold.\n\nGmail failure on the auto path falls back to the review path — a send error must produce a review card, not a lost lead.",
+          "height": 480,
+          "width": 440,
+          "color": 4
+        },
+        "id": "sticky-wait-r",
+        "name": "Sticky Note1",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          460,
+          -420
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "receive-lead-r",
+        "name": "Receive Lead",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1,
+        "position": [
+          -80,
+          260
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// MIRRORS eval/gate.js — keep in sync. Parity is enforced by\n// scripts/simulate-router.test.js, which runs both against the same grid.\nconst lead = $json;\nfunction gate(l, threshold) {\n  if (l?.routing?.decision === 'discard') return 'discard';\n  if (!l?.draft || typeof l.draft.send_confidence !== 'number') return 'human_review';\n  if ((l.message?.language ?? 'unknown') === 'unknown') return 'human_review';\n  if ((l.draft.guardrail_flags ?? []).length > 0) return 'human_review';\n  return l.draft.send_confidence >= threshold ? 'auto_send' : 'human_review';\n}\n\nconst threshold = parseFloat($env.AUTO_SEND_CONFIDENCE_THRESHOLD || '0.9');\nconst killSwitchOn = ($env.AUTO_SEND_ENABLED || 'false').toString().toLowerCase() === 'true';\nconst gate_decision = gate(lead, threshold);\n\n// Kill switch: the gate decision is COMPUTED and LOGGED either way (that IS\n// the shadow-mode data); it only takes effect when enabled.\nlet path;\nif (gate_decision === 'discard') path = 'discard';\nelse if (gate_decision === 'auto_send' && killSwitchOn) path = 'auto';\nelse path = 'review';\n\nreturn [{ json: { ...lead, _gate_decision: gate_decision, _path: path, _threshold: threshold } }];"
+        },
+        "id": "apply-gate-r",
+        "name": "Apply Gate",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          120,
+          260
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "string": [
+              {
+                "value1": "={{ $json._path }}",
+                "value2": "discard"
+              }
+            ]
+          }
+        },
+        "id": "if-discard-r",
+        "name": "Discarded?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          320,
+          260
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Spam was resolved by the Qualifier gate; the Router only stamps duration\n// and logs the row.\nconst j = $json;\nreturn [{ json: {\n  ...j,\n  pipeline: { ...j.pipeline, duration_ms: Math.max(0, Date.now() - Date.parse(j.received_at)) },\n  _human_outcome: 'discarded'\n} }];"
+        },
+        "id": "mark-discarded-r",
+        "name": "Mark Discarded",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          540,
+          60
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "string": [
+              {
+                "value1": "={{ $json._path }}",
+                "value2": "auto"
+              }
+            ]
+          }
+        },
+        "id": "if-auto-r",
+        "name": "Auto Path?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          540,
+          320
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "string": [
+              {
+                "value1": "={{ $json.contact.email }}",
+                "operation": "isNotEmpty"
+              }
+            ]
+          }
+        },
+        "id": "if-email-r",
+        "name": "Has Email?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          760,
+          200
+        ]
+      },
+      {
+        "parameters": {
+          "resource": "message",
+          "operation": "send",
+          "sendTo": "={{ $json.contact.email }}",
+          "subject": "={{ $json.message.subject ? 'Re: ' + $json.message.subject : 'Ваше звернення' }}",
+          "emailType": "text",
+          "message": "={{ $json.draft.reply_text }}",
+          "options": {}
+        },
+        "id": "send-reply-r",
+        "name": "Send Reply",
+        "type": "n8n-nodes-base.gmail",
+        "typeVersion": 2.1,
+        "position": [
+          980,
+          120
+        ],
+        "onError": "continueErrorOutput",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 2000
+      },
+      {
+        "parameters": {
+          "jsCode": "// Gmail node output replaced the item json — rebuild from Apply Gate.\nconst src = $('Apply Gate').first().json;\nconst { _path, _threshold, ...lead } = src;\nconst now = new Date().toISOString();\nreturn [{ json: {\n  ...lead,\n  routing: { decision: 'auto_send', decided_by: 'gate', resolved_at: now },\n  pipeline: { ...lead.pipeline, duration_ms: Math.max(0, Date.now() - Date.parse(lead.received_at)) },\n  _human_outcome: 'auto_sent'\n} }];"
+        },
+        "id": "mark-auto-r",
+        "name": "Mark Auto-Sent",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1200,
+          120
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Build the plain-text review card. User content is sanitized: unbalanced\n// markdown chars in a customer message would 400 the Telegram API, the\n// message would never send, and the Wait node would never be reached.\nconst j = $json;\nconst clean = (s) => (s ?? '').toString().replace(/[*_`\\[\\]]/g, '').trim();\nconst q = j.qualification ?? {};\nconst d = j.draft ?? {};\nconst e = j.enrichment;\n\nconst customer = !e ? 'дані недоступні (lookup failed)'\n  : !e.is_customer ? 'новий клієнт'\n  : `${e.orders_count} замовлень, LTV ${e.ltv} грн${(e.tags || []).includes('vip') ? ' ⭐VIP' : ''}`;\n\nconst flags = (d.guardrail_flags ?? []).length ? `\\n🚩 Guardrails: ${d.guardrail_flags.map((f) => f.replace(/_/g, ' ')).join(', ')}` : '';\n\nconst text = [\n  `🔔 Lead ${String(j.lead_id).slice(0, 8)} · ${j.source?.channel}`,\n  `Від: ${clean(j.contact?.name) || '(без імені)'} <${clean(j.contact?.email) || 'no email'}>`,\n  `Інтент: ${q.intent} · терміновість ${q.urgency} · впевненість ${q.confidence}`,\n  `Мова: ${j.message?.language} · Gate: ${String(j._gate_decision).replace(/_/g, ' ')} (поріг ${j._threshold})${flags}`,\n  `Клієнт: ${customer}`,\n  ``,\n  `── Повідомлення ──`,\n  clean(j.message?.body).slice(0, 400),\n  ``,\n  `── Чернетка (conf ${d.send_confidence}) ──`,\n  clean(d.reply_text).slice(0, 900),\n  ``,\n  `Оберіть результат кнопкою нижче 👇`\n].join('\\n');\n\nreturn [{ json: { ...j, _tg_text: text } }];"
+        },
+        "id": "prep-card-r",
+        "name": "Prep Review Card",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          760,
+          440
+        ]
+      },
+      {
+        "parameters": {
+          "chatId": "={{ $env.TELEGRAM_REVIEW_CHAT_ID }}",
+          "text": "={{ $json._tg_text }}",
+          "replyMarkup": "inlineKeyboard",
+          "inlineKeyboard": {
+            "rows": [
+              {
+                "row": {
+                  "buttons": [
+                    {
+                      "text": "✅ Відправив як є",
+                      "additionalFields": {
+                        "url": "={{ $execution.resumeUrl }}?outcome=approved"
+                      }
+                    },
+                    {
+                      "text": "✏️ З правками",
+                      "additionalFields": {
+                        "url": "={{ $execution.resumeUrl }}?outcome=edited"
+                      }
+                    },
+                    {
+                      "text": "❌ Відхилив",
+                      "additionalFields": {
+                        "url": "={{ $execution.resumeUrl }}?outcome=rejected"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "additionalFields": {}
+        },
+        "id": "send-card-r",
+        "name": "Send Review Card",
+        "type": "n8n-nodes-base.telegram",
+        "typeVersion": 1.2,
+        "position": [
+          980,
+          440
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 2000
+      },
+      {
+        "parameters": {
+          "resume": "webhook",
+          "httpMethod": "GET",
+          "options": {}
+        },
+        "id": "wait-decision-r",
+        "name": "Wait for Decision",
+        "type": "n8n-nodes-base.wait",
+        "typeVersion": 1.1,
+        "position": [
+          1200,
+          440
+        ],
+        "webhookId": "leadflow-router-decision"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Resumed by the phone tap: $json is the resume GET request. Recover the\n// lead from Prep Review Card; no query param (timeout path) -> 'expired'.\nconst req = $json;\nconst prep = $('Prep Review Card').first().json;\nconst { _tg_text, _path, _threshold, ...lead } = prep;\n\nconst raw = (req.query?.outcome ?? '').toString().toLowerCase();\nconst outcome = ['approved', 'edited', 'rejected'].includes(raw) ? raw : 'expired';\nconst now = new Date().toISOString();\n\nreturn [{ json: {\n  ...lead,\n  routing: { decision: 'human_review', decided_by: 'human', resolved_at: now },\n  pipeline: { ...lead.pipeline, duration_ms: Math.max(0, Date.now() - Date.parse(lead.received_at)) },\n  _human_outcome: outcome\n} }];"
+        },
+        "id": "record-outcome-r",
+        "name": "Record Outcome",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1420,
+          440
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// One shared logging chain for all three paths: strip meta, build the flat\n// shadow row. Column semantics documented in docs/router.md.\nconst { _gate_decision, _human_outcome, _path, _threshold, _tg_text, ...lead } = $json;\nconst row = {\n  ts: new Date().toISOString(),\n  lead_id: lead.lead_id,\n  channel: lead.source?.channel ?? '',\n  language: lead.message?.language ?? '',\n  intent: lead.qualification?.intent ?? '',\n  urgency: lead.qualification?.urgency ?? '',\n  qual_confidence: lead.qualification?.confidence ?? 0,\n  send_confidence: lead.draft?.send_confidence ?? 0,\n  guardrail_flags: (lead.draft?.guardrail_flags ?? []).join(';'),\n  gate_decision: _gate_decision ?? '',\n  outcome: _human_outcome ?? '',\n  duration_ms: lead.pipeline?.duration_ms ?? 0\n};\nreturn [{ json: { ...lead, _row: row } }];"
+        },
+        "id": "finalize-row-r",
+        "name": "Finalize & Prep Row",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1640,
+          260
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "append",
+          "documentId": {
+            "__rl": true,
+            "value": "={{ $env.GOOGLE_SHEETS_SPREADSHEET_ID }}",
+            "mode": "id"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "shadow",
+            "mode": "name"
+          },
+          "columns": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "ts": "={{ $json._row.ts }}",
+              "lead_id": "={{ $json._row.lead_id }}",
+              "channel": "={{ $json._row.channel }}",
+              "language": "={{ $json._row.language }}",
+              "intent": "={{ $json._row.intent }}",
+              "urgency": "={{ $json._row.urgency }}",
+              "qual_confidence": "={{ $json._row.qual_confidence }}",
+              "send_confidence": "={{ $json._row.send_confidence }}",
+              "guardrail_flags": "={{ $json._row.guardrail_flags }}",
+              "gate_decision": "={{ $json._row.gate_decision }}",
+              "outcome": "={{ $json._row.outcome }}",
+              "duration_ms": "={{ $json._row.duration_ms }}"
+            }
+          },
+          "options": {}
+        },
+        "id": "append-row-r",
+        "name": "Append Log Row",
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.5,
+        "position": [
+          1860,
+          260
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Sheets response (or its error) replaced the json — restore the clean lead.\n// Logging must never mutate or kill a lead.\nconst { _row, ...lead } = $('Finalize & Prep Row').first().json;\nreturn [{ json: lead }];"
+        },
+        "id": "restore-lead-r",
+        "name": "Restore Lead",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2080,
+          260
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "return-lead-r",
+        "name": "Return Lead",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          2300,
+          260
+        ]
+      }
+    ],
+    "connections": {
+      "Receive Lead": {
+        "main": [
+          [
+            {
+              "node": "Apply Gate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Apply Gate": {
+        "main": [
+          [
+            {
+              "node": "Discarded?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Discarded?": {
+        "main": [
+          [
+            {
+              "node": "Mark Discarded",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Auto Path?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Mark Discarded": {
+        "main": [
+          [
+            {
+              "node": "Finalize & Prep Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Auto Path?": {
+        "main": [
+          [
+            {
+              "node": "Has Email?",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Prep Review Card",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Has Email?": {
+        "main": [
+          [
+            {
+              "node": "Send Reply",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Prep Review Card",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Send Reply": {
+        "main": [
+          [
+            {
+              "node": "Mark Auto-Sent",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Prep Review Card",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Mark Auto-Sent": {
+        "main": [
+          [
+            {
+              "node": "Finalize & Prep Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Prep Review Card": {
+        "main": [
+          [
+            {
+              "node": "Send Review Card",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Send Review Card": {
+        "main": [
+          [
+            {
+              "node": "Wait for Decision",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Wait for Decision": {
+        "main": [
+          [
+            {
+              "node": "Record Outcome",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Record Outcome": {
+        "main": [
+          [
+            {
+              "node": "Finalize & Prep Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Finalize & Prep Row": {
+        "main": [
+          [
+            {
+              "node": "Append Log Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Append Log Row": {
+        "main": [
+          [
+            {
+              "node": "Restore Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Restore Lead": {
+        "main": [
+          [
+            {
+              "node": "Return Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF05router000000",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 06 Metrics Digest",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 06 Metrics Digest (daily)\n\nEvery evening: reads the `shadow` tab → computes 24h lead metrics (volume, auto-resolve %, agreement, p95 latency, guardrail flags, language mix) → pulls per-agent run stats from the n8n API (each agent is a sub-workflow, so the executions API already has per-agent durations — no schema change needed) → one Telegram digest.\n\n**Degrades, never dies:** Sheets read and both API calls are continue-on-error — a broken source becomes a line in the digest, not a missing digest.\n\n**Setup after import:**\n1. Sheets credential on **Read Shadow Rows** · Telegram credential on **Send Digest**\n2. Env: `N8N_BASE_URL`, `N8N_API_KEY`, `TELEGRAM_ALERT_CHAT_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID`\n3. Verify the Schedule Trigger fires at 20:00 (rule shape varies slightly by n8n version)\n4. Settings → Error Workflow → `LeadFlow · 00 Error Handler`",
+          "height": 460,
+          "width": 470
+        },
+        "id": "sticky-md",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          -340
+        ]
+      },
+      {
+        "parameters": {
+          "rule": {
+            "interval": [
+              {
+                "field": "days",
+                "daysInterval": 1,
+                "triggerAtHour": 20,
+                "triggerAtMinute": 0
+              }
+            ]
+          }
+        },
+        "id": "schedule-md",
+        "name": "Daily 20:00",
+        "type": "n8n-nodes-base.scheduleTrigger",
+        "typeVersion": 1.2,
+        "position": [
+          -60,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "read",
+          "documentId": {
+            "__rl": true,
+            "value": "={{ $env.GOOGLE_SHEETS_SPREADSHEET_ID }}",
+            "mode": "id"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "shadow",
+            "mode": "name"
+          },
+          "options": {}
+        },
+        "id": "read-shadow-md",
+        "name": "Read Shadow Rows",
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.5,
+        "position": [
+          160,
+          220
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Runs over ALL rows returned by the sheet read. Computes the 24h window\n// + all-time totals. Sheet unreachable -> zeroed metrics with a note.\nconst rows = (items ?? []).map((i) => i.json).filter((r) => r && r.ts && !r.error);\nconst sheetOk = !(items?.length === 1 && items[0].json?.error);\nconst now = Date.now();\nconst DAY = 24 * 3600 * 1000;\nconst day = rows.filter((r) => now - Date.parse(r.ts) <= DAY);\n\nconst by = (arr, key) => arr.reduce((a, r) => { const k = String(r[key] ?? ''); a[k] = (a[k] || 0) + 1; return a; }, {});\nconst outcomes = by(day, 'outcome');\nconst langs = by(day, 'language');\nconst intents = by(day, 'intent');\n\nconst discarded = outcomes.discarded || 0;\nconst autoSent = outcomes.auto_sent || 0;\nconst approved = outcomes.approved || 0;\nconst edited = outcomes.edited || 0;\nconst rejected = outcomes.rejected || 0;\nconst expired = outcomes.expired || 0;\nconst nonDiscard = day.length - discarded;\nconst human = approved + edited + rejected;\n\nconst durations = day.map((r) => Number(r.duration_ms)).filter((d) => d > 0).sort((a, b) => a - b);\nconst pct = (arr, p) => arr.length ? arr[Math.max(0, Math.ceil(p * arr.length) - 1)] : 0;\nconst avg = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0;\n\nconst flagged = day.filter((r) => String(r.guardrail_flags ?? '').trim() !== '').length;\n\nreturn [{ json: { _m: {\n  sheet_ok: sheetOk,\n  day_total: day.length,\n  discarded, auto_sent: autoSent, approved, edited, rejected, expired,\n  non_discard: nonDiscard,\n  auto_resolve_pct: nonDiscard ? Math.round((autoSent / nonDiscard) * 100) : 0,\n  agreement_pct: human ? Math.round((approved / human) * 100) : null,\n  human,\n  flagged,\n  avg_ms: avg,\n  p95_ms: pct(durations, 0.95),\n  langs, intents,\n  all_time: rows.length\n} } }];"
+        },
+        "id": "compute-md",
+        "name": "Compute Daily Metrics",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          380,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "method": "GET",
+          "url": "={{ ($env.N8N_BASE_URL || 'http://localhost:5678').replace(/\\/$/, '') }}/api/v1/workflows?limit=100",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-N8N-API-KEY",
+                "value": "={{ $env.N8N_API_KEY }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 10000
+          }
+        },
+        "id": "fetch-wf-md",
+        "name": "Fetch Workflows",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          600,
+          220
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "method": "GET",
+          "url": "={{ ($env.N8N_BASE_URL || 'http://localhost:5678').replace(/\\/$/, '') }}/api/v1/executions?limit=250",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "X-N8N-API-KEY",
+                "value": "={{ $env.N8N_API_KEY }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 10000
+          }
+        },
+        "id": "fetch-exec-md",
+        "name": "Fetch Executions",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          820,
+          220
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Assemble the digest. Plain text, markdown-stripped, underscores humanized\n// (the M6 lesson). Missing sources become lines, not missing digests.\nconst m = $('Compute Daily Metrics').first().json._m;\nconst wfResp = $('Fetch Workflows').first().json;\nconst exResp = $json;\nconst now = Date.now();\nconst DAY = 24 * 3600 * 1000;\n\nlet agentLines = [];\nconst wfs = Array.isArray(wfResp?.data) ? wfResp.data : null;\nconst exs = Array.isArray(exResp?.data) ? exResp.data : null;\nif (wfs && exs) {\n  const nameById = {};\n  for (const w of wfs) if ((w.name || '').startsWith('LeadFlow')) nameById[w.id] = w.name.replace('LeadFlow · ', '');\n  const perAgent = {};\n  for (const e of exs) {\n    const name = nameById[e.workflowId];\n    if (!name) continue;\n    if (!e.startedAt || now - Date.parse(e.startedAt) > DAY) continue;\n    const a = (perAgent[name] = perAgent[name] || { runs: 0, errors: 0, durs: [] });\n    a.runs++;\n    if (e.status === 'error') a.errors++;\n    if (e.status === 'success' && e.stoppedAt) a.durs.push(Date.parse(e.stoppedAt) - Date.parse(e.startedAt));\n  }\n  agentLines = Object.entries(perAgent).sort().map(([name, a]) => {\n    const avg = a.durs.length ? (a.durs.reduce((x, y) => x + y, 0) / a.durs.length / 1000).toFixed(1) : '—';\n    return `${name}: ${a.runs} runs · ${a.errors} err · avg ${avg}s`;\n  });\n  if (!agentLines.length) agentLines = ['no LeadFlow executions in 24h'];\n} else {\n  agentLines = ['n8n API unavailable — per-agent stats skipped'];\n}\n\nconst s = (v) => String(v ?? '').replace(/[*_`\\[\\]]/g, ' ');\nconst dist = (obj) => Object.entries(obj || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${s(k) || '?'} ${v}`).join(' · ') || '—';\n\nconst lines = [\n  `📊 LeadFlow digest — ${new Date().toISOString().slice(0, 10)}`,\n  ``,\n  `── Last 24h ──`,\n  `Leads: ${m.day_total} (${m.discarded} discarded)`,\n  `Auto-sent: ${m.auto_sent} (${m.auto_resolve_pct}% of non-spam)`,\n  `Human: ✅${m.approved} ✏️${m.edited} ❌${m.rejected} ⏰${m.expired}` + (m.agreement_pct !== null ? ` (agreement ${m.agreement_pct}%)` : ''),\n  `Guardrail flags: ${m.flagged}`,\n  `Latency: avg ${(m.avg_ms / 1000).toFixed(1)}s · p95 ${(m.p95_ms / 1000).toFixed(1)}s`,\n  `Langs: ${dist(m.langs)}`,\n  `Intents: ${dist(m.intents)}`,\n  m.sheet_ok ? '' : '⚠ shadow sheet unreachable — 24h numbers may be incomplete',\n  ``,\n  `── Agents 24h ──`,\n  ...agentLines,\n  ``,\n  `── All-time ──`,\n  `Rows logged: ${m.all_time}`\n].filter((l) => l !== '');\n\nreturn [{ json: { _digest: lines.join('\\n') } }];"
+        },
+        "id": "build-digest-md",
+        "name": "Build Digest",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1040,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "chatId": "={{ $env.TELEGRAM_ALERT_CHAT_ID }}",
+          "text": "={{ $json._digest }}",
+          "additionalFields": {}
+        },
+        "id": "send-digest-md",
+        "name": "Send Digest",
+        "type": "n8n-nodes-base.telegram",
+        "typeVersion": 1.2,
+        "position": [
+          1260,
+          220
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 2000
+      }
+    ],
+    "connections": {
+      "Daily 20:00": {
+        "main": [
+          [
+            {
+              "node": "Read Shadow Rows",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Read Shadow Rows": {
+        "main": [
+          [
+            {
+              "node": "Compute Daily Metrics",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Compute Daily Metrics": {
+        "main": [
+          [
+            {
+              "node": "Fetch Workflows",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Fetch Workflows": {
+        "main": [
+          [
+            {
+              "node": "Fetch Executions",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Fetch Executions": {
+        "main": [
+          [
+            {
+              "node": "Build Digest",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build Digest": {
+        "main": [
+          [
+            {
+              "node": "Send Digest",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF06metricsdiges",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 07 DLQ Handoff",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 07 DLQ Handoff (shared)\n\nThe ONE dead-letter implementation. Called from: 01 (malformed payload, contract-invalid), 02/04 (LLM repair exhausted), and 00 Error Handler (any unhandled workflow error).\n\n**Build DLQ Row is defensive** — it classifies the caller by payload shape (tested heuristics), so callers just call, no context ceremony.\n\n**Zero-silent-loss chain:** Sheets append `onError: continue` → Telegram alert (retry ×3, `onError: continue`) → **Verify Logged throws if BOTH failed**, making the failure visible in the executions list. Loop bound: 00's call into this workflow is itself continue-on-error, so a dead Sheets+Telegram costs at most 2 handler runs per original failure, never an infinite cascade.\n\n**Setup:** Sheets credential on **Append DLQ Row** (`dlq` tab, header: ts, lead_id, agent, node, reason, error, replayable, execution_url, snapshot) · Telegram credential on **Send Alert** · env `TELEGRAM_ALERT_CHAT_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID`.",
+          "height": 480,
+          "width": 470
+        },
+        "id": "sticky-dlq",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          -360
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "receive-dlq",
+        "name": "Receive",
+        "type": "n8n-nodes-base.executeWorkflowTrigger",
+        "typeVersion": 1,
+        "position": [
+          -60,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Defensive classification of the caller by payload shape.\n// A) 00 error handler: { dlq_agent, dlq_node, dlq_error, dlq_execution_url, lead }\n// B) 01 payload reject: { ok:false, http_status, reason, raw_sample? } — no lead exists yet\n// C) 01 contract-invalid: full lead + _contract_ok:false + _contract_errors\n// D) 02 repair exhausted: lead + _errors, qualification NOT yet merged (intent null)\n// E) 04 repair exhausted: lead + _errors, qualification filled\nconst j = $json;\nlet agent, node, reason, error, lead = null, execUrl = '';\n\nif (j.dlq_agent) { // A\n  agent = j.dlq_agent;\n  node = j.dlq_node ?? 'unknown';\n  reason = 'workflow_error';\n  error = j.dlq_error ?? 'unknown';\n  lead = j.lead ?? null;\n  execUrl = j.dlq_execution_url ?? '';\n} else if (Array.isArray(j._contract_errors)) { // C\n  agent = '01-intake';\n  node = 'Validate Lead Contract';\n  reason = 'contract_invalid';\n  error = j._contract_errors.join('; ');\n  const { _contract_ok, _contract_errors, ...rest } = j;\n  lead = rest;\n} else if (Array.isArray(j._errors)) { // D / E\n  const isQualifier = !j.qualification || j.qualification.intent === null;\n  agent = isQualifier ? '02-qualifier' : '04-drafter';\n  node = 'Validate LLM Output';\n  reason = 'llm_repair_exhausted';\n  error = j._errors.join('; ');\n  const { _valid, _errors, _raw, _qual_attempt, _draft_attempt, _is_vip, ...rest } = j;\n  lead = rest;\n} else if (j.ok === false && j.reason) { // B\n  agent = '01-intake';\n  node = 'Verify & Parse';\n  reason = j.reason;\n  error = 'payload rejected before lead creation; raw sample: ' + ((j.raw_sample ?? '(none)').toString().slice(0, 400));\n} else {\n  agent = 'unknown';\n  node = 'unknown';\n  reason = 'unclassified';\n  error = JSON.stringify(j).slice(0, 500);\n}\n\nconst snapshotFull = lead ? JSON.stringify(lead) : '';\nconst snapshot = snapshotFull.length > 45000 ? snapshotFull.slice(0, 45000) + '…TRUNCATED' : snapshotFull;\n\nconst row = {\n  ts: new Date().toISOString(),\n  lead_id: lead?.lead_id ?? 'n/a',\n  agent,\n  node,\n  reason,\n  error: String(error).slice(0, 1000),\n  replayable: !!(lead && lead.message?.body),\n  execution_url: execUrl.startsWith('http') ? execUrl : '',\n  snapshot\n};\n\n// Telegram: plain text, markdown chars stripped (the M6 lesson — one\n// unbalanced * in an error message and the alert itself fails).\nconst clean = (s) => String(s ?? '').replace(/[*_`\\[\\]]/g, ' ');\nconst alert = [\n  `🚨 DLQ: ${clean(agent)}`,\n  `node: ${clean(node)}`,\n  `reason: ${clean(reason).replace(/_/g, ' ')}`,\n  `lead: ${row.lead_id}`,\n  clean(error).slice(0, 300),\n  row.execution_url\n].filter(Boolean).join('\\n');\n\nreturn [{ json: { _row: row, _alert_text: alert } }];"
+        },
+        "id": "build-row-dlq",
+        "name": "Build DLQ Row",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          160,
+          220
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "append",
+          "documentId": {
+            "__rl": true,
+            "value": "={{ $env.GOOGLE_SHEETS_SPREADSHEET_ID }}",
+            "mode": "id"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "dlq",
+            "mode": "name"
+          },
+          "columns": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "ts": "={{ $json._row.ts }}",
+              "lead_id": "={{ $json._row.lead_id }}",
+              "agent": "={{ $json._row.agent }}",
+              "node": "={{ $json._row.node }}",
+              "reason": "={{ $json._row.reason }}",
+              "error": "={{ $json._row.error }}",
+              "replayable": "={{ $json._row.replayable }}",
+              "execution_url": "={{ $json._row.execution_url }}",
+              "snapshot": "={{ $json._row.snapshot }}"
+            }
+          },
+          "options": {}
+        },
+        "id": "append-dlq",
+        "name": "Append DLQ Row",
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.5,
+        "position": [
+          380,
+          220
+        ],
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "chatId": "={{ $env.TELEGRAM_ALERT_CHAT_ID }}",
+          "text": "={{ $('Build DLQ Row').first().json._alert_text }}",
+          "additionalFields": {}
+        },
+        "id": "alert-dlq",
+        "name": "Send Alert",
+        "type": "n8n-nodes-base.telegram",
+        "typeVersion": 1.2,
+        "position": [
+          600,
+          220
+        ],
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 2000,
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "// Last line of defense against SILENT loss: if BOTH the sheet append and\n// the Telegram alert failed, throw — the failed execution in the n8n list\n// is itself the alarm. (Bounded: see sticky note re loop protection.)\nconst sheetsOut = $('Append DLQ Row').first().json ?? {};\nconst tgOut = $json ?? {};\nconst sheetsFailed = !!sheetsOut.error;\nconst tgFailed = !!tgOut.error && !tgOut.message_id;\nif (sheetsFailed && tgFailed) {\n  throw new Error('DLQ TOTAL FAILURE: both Sheets and Telegram unreachable. Row: ' + JSON.stringify($('Build DLQ Row').first().json._row).slice(0, 500));\n}\nreturn [{ json: { logged: true, sheets_ok: !sheetsFailed, telegram_ok: !tgFailed, lead_id: $('Build DLQ Row').first().json._row.lead_id } }];"
+        },
+        "id": "verify-dlq",
+        "name": "Verify Logged",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          820,
+          220
+        ]
+      },
+      {
+        "parameters": {},
+        "id": "done-dlq",
+        "name": "Done",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          1040,
+          220
+        ]
+      }
+    ],
+    "connections": {
+      "Receive": {
+        "main": [
+          [
+            {
+              "node": "Build DLQ Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build DLQ Row": {
+        "main": [
+          [
+            {
+              "node": "Append DLQ Row",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Append DLQ Row": {
+        "main": [
+          [
+            {
+              "node": "Send Alert",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Send Alert": {
+        "main": [
+          [
+            {
+              "node": "Verify Logged",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Verify Logged": {
+        "main": [
+          [
+            {
+              "node": "Done",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF07dlqhandoff00",
+    "active": false
+  },
+  {
+    "name": "LeadFlow · 90 Eval Harness",
+    "nodes": [
+      {
+        "parameters": {
+          "content": "## 90 Eval Harness (tooling, not pipeline)\n\nReplays one golden-set lead through **02 Qualifier → 04 Drafter** and responds with the final lead JSON. Driven by `eval/run.js` (`npm run eval`).\n\n**Enrichment is a FIXTURE** from the payload — 03/Shopify is deliberately bypassed: the eval measures the LLM steps deterministically, not Shopify uptime.\n\n**⚠ Setup after import (required):**\n1. Open **Run Qualifier** → select workflow `LeadFlow · 02 Qualifier` from the dropdown\n2. Open **Run Drafter** → select `LeadFlow · 04 Drafter`\n(Workflow IDs are instance-specific and cannot ship in the export.)\n3. Same env as 01: `WEBHOOK_HMAC_SECRET`\n4. Activate. URL: `{N8N_BASE_URL}/webhook/leadflow-eval`\n\nPayload: `{ golden_id, channel, contact, message, enrichment }`, HMAC-signed like 01.",
+          "height": 460,
+          "width": 460
+        },
+        "id": "sticky-eval-h",
+        "name": "Sticky Note",
+        "type": "n8n-nodes-base.stickyNote",
+        "typeVersion": 1,
+        "position": [
+          -40,
+          -320
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "leadflow-eval",
+          "responseMode": "responseNode",
+          "options": {
+            "rawBody": true
+          }
+        },
+        "id": "eval-webhook-h",
+        "name": "Eval Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 1.1,
+        "position": [
+          -40,
+          240
+        ],
+        "webhookId": "leadflow-eval"
+      },
+      {
+        "parameters": {
+          "mode": "binaryToJson",
+          "destinationKey": "raw_body",
+          "options": {
+            "encoding": "utf-8",
+            "jsonParse": false,
+            "keepSource": true,
+            "setAllData": false
+          }
+        },
+        "id": "extract-raw-h",
+        "name": "Extract Raw Body",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "typeVersion": 1,
+        "position": [
+          180,
+          240
+        ]
+      },
+      {
+        "parameters": {
+          "action": "hmac",
+          "type": "SHA256",
+          "value": "={{ $json.raw_body }}",
+          "dataPropertyName": "computed_signature",
+          "secret": "={{ $env.WEBHOOK_HMAC_SECRET }}"
+        },
+        "id": "compute-hmac-h",
+        "name": "Compute HMAC",
+        "type": "n8n-nodes-base.crypto",
+        "typeVersion": 1,
+        "position": [
+          380,
+          240
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// Verify signature (same timing-safe pattern as 01) and build a full\n// schema-shaped lead with FIXTURE enrichment from the payload.\nconst wh = $('Eval Webhook').first().json;\nconst headers = wh.headers ?? {};\nconst raw = ($json.raw_body ?? '').toString();\nconst computed = ($json.computed_signature ?? '').toString().toLowerCase();\n\nlet sig = (headers['x-leadflow-signature'] ?? '').toString().trim().toLowerCase();\nif (sig.startsWith('sha256=')) sig = sig.slice(7);\nfunction timingSafeEqual(a, b) {\n  if (a.length !== b.length) return false;\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\nif (!sig || !computed || !timingSafeEqual(sig, computed)) {\n  return [{ json: { ok: false } }];\n}\n\nlet p;\ntry { p = JSON.parse(raw); } catch (e) { return [{ json: { ok: false } }]; }\n\n// uuid via Math.random is acceptable for EVAL leads only — they never enter\n// the production pipeline or DLQ.\nfunction uuid() {\n  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {\n    const r = (Math.random() * 16) | 0;\n    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);\n  });\n}\n\nreturn [{ json: {\n  ok: true,\n  schema_version: '1.0',\n  lead_id: uuid(),\n  received_at: new Date().toISOString(),\n  source: { channel: p.channel === 'gmail' ? 'gmail' : 'webhook', raw_ref: 'eval:' + (p.golden_id ?? 'unknown') },\n  contact: { email: (p.contact?.email ?? '').toLowerCase().trim(), name: (p.contact?.name ?? '').trim() },\n  message: { subject: p.message?.subject ?? '', body: p.message?.body ?? '(empty)', language: 'unknown' },\n  qualification: { is_lead: null, intent: null, urgency: null, product_interest: [], confidence: 0 },\n  enrichment: p.enrichment ?? { is_customer: false, orders_count: 0, ltv: 0, last_order_at: null, tags: [] },\n  draft: { reply_text: '', send_confidence: 0, guardrail_flags: [] },\n  routing: { decision: null, decided_by: null, resolved_at: null },\n  pipeline: { errors: [], retries: 0, duration_ms: 0 }\n} }];"
+        },
+        "id": "verify-build-h",
+        "name": "Verify & Build Lead",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          580,
+          240
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "boolean": [
+              {
+                "value1": "={{ $json.ok }}",
+                "value2": true
+              }
+            ]
+          }
+        },
+        "id": "if-auth-h",
+        "name": "Auth OK?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          780,
+          240
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "text",
+          "responseBody": "={{ JSON.stringify({ error: 'invalid_signature_or_payload' }) }}",
+          "options": {
+            "responseCode": 401,
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "content-type",
+                  "value": "application/json"
+                }
+              ]
+            }
+          }
+        },
+        "id": "respond-401-h",
+        "name": "Respond 401",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1000,
+          420
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "// The 'ok' flag did its job at the gate — strip it so sub-workflows get a\n// pure schema-shaped lead.\nconst { ok, ...lead } = $json;\nreturn [{ json: lead }];"
+        },
+        "id": "strip-ok-h",
+        "name": "Strip Gate Flag",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1000,
+          160
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF02qualifier000",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 02 Qualifier"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "run-qualifier-h",
+        "name": "Run Qualifier",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          1200,
+          160
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "string": [
+              {
+                "value1": "={{ $json.routing.decision }}",
+                "value2": "discard"
+              }
+            ]
+          }
+        },
+        "id": "if-discarded-h",
+        "name": "Discarded?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 1,
+        "position": [
+          1400,
+          160
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "text",
+          "responseBody": "={{ JSON.stringify($json) }}",
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "content-type",
+                  "value": "application/json"
+                }
+              ]
+            }
+          }
+        },
+        "id": "respond-discarded-h",
+        "name": "Respond Discarded",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1620,
+          60
+        ]
+      },
+      {
+        "parameters": {
+          "workflowId": {
+            "__rl": true,
+            "value": "LF04drafter00000",
+            "mode": "list",
+            "cachedResultName": "LeadFlow · 04 Drafter"
+          },
+          "options": {
+            "waitForSubWorkflow": true
+          }
+        },
+        "id": "run-drafter-h",
+        "name": "Run Drafter",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "typeVersion": 1.1,
+        "position": [
+          1620,
+          260
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "text",
+          "responseBody": "={{ JSON.stringify($json) }}",
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "content-type",
+                  "value": "application/json"
+                }
+              ]
+            }
+          }
+        },
+        "id": "respond-final-h",
+        "name": "Respond Final",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          1840,
+          260
+        ]
+      }
+    ],
+    "connections": {
+      "Eval Webhook": {
+        "main": [
+          [
+            {
+              "node": "Extract Raw Body",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Extract Raw Body": {
+        "main": [
+          [
+            {
+              "node": "Compute HMAC",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Compute HMAC": {
+        "main": [
+          [
+            {
+              "node": "Verify & Build Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Verify & Build Lead": {
+        "main": [
+          [
+            {
+              "node": "Auth OK?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Auth OK?": {
+        "main": [
+          [
+            {
+              "node": "Strip Gate Flag",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Respond 401",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Strip Gate Flag": {
+        "main": [
+          [
+            {
+              "node": "Run Qualifier",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Run Qualifier": {
+        "main": [
+          [
+            {
+              "node": "Discarded?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Discarded?": {
+        "main": [
+          [
+            {
+              "node": "Respond Discarded",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Run Drafter",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Run Drafter": {
+        "main": [
+          [
+            {
+              "node": "Respond Final",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "pinData": {},
+    "settings": {
+      "executionOrder": "v1",
+      "errorWorkflow": "LF00errorhandler"
+    },
+    "meta": {
+      "templateCredsSetupCompleted": false
+    },
+    "id": "LF90evalharness0",
+    "active": false
+  }
+]

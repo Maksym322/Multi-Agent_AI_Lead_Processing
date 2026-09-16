@@ -1,0 +1,607 @@
+{
+  "name": "LeadFlow · 01 Intake",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 01 Intake\n\n**Purpose:** two channels (Gmail, HMAC-signed webhook) → one schema-valid lead object → handoff to 02 Qualifier.\n\n**Input contract (webhook POST body):**\n`{ \"email\": \"\", \"name\": \"\", \"subject\": \"\", \"body\": \"required non-empty\" }`\n\n**Output contract:** lead per `schema/lead.schema.json` v1.0 — both channels produce identical shape because they share the same Init Lead node.\n\n**Setup after import:**\n1. Assign Gmail OAuth2 credential to Gmail Trigger\n2. Env: `WEBHOOK_HMAC_SECRET`, `WEBHOOK_MAX_PAYLOAD_KB`, `WEBHOOK_RATE_LIMIT_PER_MIN`\n3. Activate workflow (static-data rate limit only works in production executions)\n\nTest: `npm run webhook:test` (see docs/intake.md)",
+        "height": 420,
+        "width": 440
+      },
+      "id": "sticky-overview",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Security gate\n\n1. **Soft rate limit** — sliding 60s window in workflow static data (best-effort; the hard limit belongs at your reverse proxy / Cloudflare)\n2. **Payload size cap** — `WEBHOOK_MAX_PAYLOAD_KB` (n8n's own hard cap: `N8N_PAYLOAD_SIZE_MAX`)\n3. **HMAC-SHA256** over the RAW request body, timing-safe compare vs `x-leadflow-signature` header (`sha256=<hex>` or bare hex)\n4. Unsigned/invalid → **401**, never processed\n5. Valid signature but malformed JSON → **400 + DLQ**, never a crash",
+        "height": 320,
+        "width": 380,
+        "color": 3
+      },
+      "id": "sticky-security",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadflow-intake",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "webhook-intake",
+      "name": "Webhook Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [
+        -40,
+        220
+      ],
+      "webhookId": "leadflow-intake"
+    },
+    {
+      "parameters": {
+        "mode": "binaryToJson",
+        "destinationKey": "raw_body",
+        "options": {
+          "encoding": "utf-8",
+          "jsonParse": false,
+          "keepSource": true,
+          "setAllData": false
+        }
+      },
+      "id": "extract-raw-body",
+      "name": "Extract Raw Body",
+      "type": "n8n-nodes-base.moveBinaryData",
+      "typeVersion": 1,
+      "position": [
+        180,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.raw_body }}",
+        "dataPropertyName": "computed_signature",
+        "secret": "={{ $env.WEBHOOK_HMAC_SECRET }}"
+      },
+      "id": "compute-hmac",
+      "name": "Compute HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        380,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hash",
+        "type": "SHA256",
+        "value": "={{ $json.raw_body }}",
+        "dataPropertyName": "payload_hash"
+      },
+      "id": "hash-payload",
+      "name": "Hash Payload",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        580,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs once per webhook call (single item pipeline).\n// Order of checks: rate limit -> size cap -> HMAC -> JSON parse -> shape.\nconst wh = $('Webhook Intake').first().json;\nconst headers = wh.headers ?? {};\nconst raw = ($json.raw_body ?? '').toString();\nconst computed = ($json.computed_signature ?? '').toString().toLowerCase();\n\nconst maxKb = parseInt($env.WEBHOOK_MAX_PAYLOAD_KB || '64', 10);\nconst limitPerMin = parseInt($env.WEBHOOK_RATE_LIMIT_PER_MIN || '60', 10);\n\n// --- 1. soft rate limit: sliding 60s window in workflow static data ---\n// Persists only for PRODUCTION executions; writes are best-effort under\n// concurrency. This is a tripwire, not a fortress — the hard limit\n// belongs at the reverse proxy (see docs/intake.md).\nconst sd = $getWorkflowStaticData('global');\nconst now = Date.now();\nif (!sd.rl || now - sd.rl.start > 60000) sd.rl = { start: now, count: 0 };\nsd.rl.count += 1;\nif (sd.rl.count > limitPerMin) {\n  return [{ json: { ok: false, http_status: 429, reason: 'rate_limited' } }];\n}\n\n// --- 2. payload size cap (char count ~ bytes; exact cap = N8N_PAYLOAD_SIZE_MAX) ---\nif (raw.length > maxKb * 1024) {\n  return [{ json: { ok: false, http_status: 400, reason: 'payload_too_large' } }];\n}\n\n// --- 3. HMAC-SHA256 verification, timing-safe compare (plain JS: the Code\n// node sandbox blocks require('crypto') by default, so no timingSafeEqual) ---\nlet sig = (headers['x-leadflow-signature'] ?? '').toString().trim().toLowerCase();\nif (sig.startsWith('sha256=')) sig = sig.slice(7);\nfunction timingSafeEqual(a, b) {\n  if (a.length !== b.length) return false; // HMAC hex is fixed-length; leaks nothing useful\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\nif (!sig || !computed || !timingSafeEqual(sig, computed)) {\n  return [{ json: { ok: false, http_status: 401, reason: 'invalid_signature' } }];\n}\n\n// --- 4. parse (signature already proven: sender knows the secret) ---\nlet payload;\ntry {\n  payload = JSON.parse(raw);\n} catch (e) {\n  return [{ json: { ok: false, http_status: 400, reason: 'malformed_json', raw_sample: raw.slice(0, 500) } }];\n}\n\n// --- 5. minimal shape check: body is the only hard-required field ---\nif (typeof payload !== 'object' || payload === null || Array.isArray(payload) ||\n    typeof payload.body !== 'string' || payload.body.trim() === '') {\n  return [{ json: { ok: false, http_status: 400, reason: 'missing_required_field_body', raw_sample: raw.slice(0, 500) } }];\n}\n\nreturn [{ json: {\n  ok: true,\n  http_status: 202,\n  channel: 'webhook',\n  raw_ref: 'sha256:' + ($json.payload_hash ?? ''),\n  email: (payload.email ?? '').toString(),\n  name: (payload.name ?? '').toString(),\n  subject: (payload.subject ?? '').toString(),\n  body: payload.body.toString()\n} }];"
+      },
+      "id": "verify-and-parse",
+      "name": "Verify & Parse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-authorized",
+      "name": "Authorized?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1000,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.http_status }}",
+              "operation": "equal",
+              "value2": 400
+            }
+          ]
+        }
+      },
+      "id": "if-malformed",
+      "name": "Malformed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1220,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "dlq-stub-payload",
+      "name": "DLQ Handoff (payload)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: $json.reason }) }}",
+        "options": {
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "content-type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-400",
+      "name": "Respond 400 Bad Request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1660,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ $json.http_status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "content-type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-reject",
+      "name": "Respond Reject",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ status: 'accepted' }) }}",
+        "options": {
+          "responseCode": 202,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "content-type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-202",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1220,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {},
+        "options": {}
+      },
+      "id": "gmail-trigger",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [
+        780,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gmail Trigger payload shapes vary by n8n version and 'simple' setting —\n// extract defensively rather than trusting one layout.\nconst j = $json;\n\nfunction stripHtml(h) {\n  return (h || '')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ')\n    .replace(/&amp;/gi, '&')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction parseAddr(str) {\n  // \"Ivan Petrenko <ivan@gmail.com>\" | \"ivan@gmail.com\"\n  const m = /<([^>]+)>/.exec(str || '');\n  if (m) {\n    return { email: m[1].trim(), name: (str.replace(m[0], '').trim().replace(/^\"|\"$/g, '')) };\n  }\n  return { email: (str || '').trim(), name: '' };\n}\n\nlet email = '';\nlet name = '';\nconst f = j.from;\nif (f && typeof f === 'object') {\n  const v = Array.isArray(f.value) ? f.value[0] : f;\n  email = v?.address ?? '';\n  name = v?.name ?? '';\n  if (!email && typeof f.text === 'string') ({ email, name } = parseAddr(f.text));\n} else if (typeof f === 'string') {\n  ({ email, name } = parseAddr(f));\n}\n\nconst subject = (j.subject ?? j.Subject ?? '').toString();\n// pick first NON-EMPTY candidate ('' is falsy but not nullish — ?? alone is a trap here)\nconst firstNonEmpty = (...vals) => vals.map(v => (v ?? '').toString().trim()).find(v => v !== '') ?? '';\nconst body = firstNonEmpty(j.text, j.textPlain, stripHtml(j.html), j.snippet);\nconst rawRef = (j.id ?? j.messageId ?? (j.headers && j.headers['message-id']) ?? ('gmail-' + Date.now())).toString();\n\nreturn [{ json: {\n  channel: 'gmail',\n  raw_ref: rawRef,\n  email: email.toLowerCase().trim(),\n  name: name.trim(),\n  subject,\n  body\n} }];"
+      },
+      "id": "normalize-gmail",
+      "name": "Normalize Gmail",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "action": "generate",
+        "dataPropertyName": "lead_id",
+        "encodingType": "uuid"
+      },
+      "id": "generate-lead-id",
+      "name": "Generate Lead ID",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        1460,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={{ {\n  \"schema_version\": \"1.0\",\n  \"lead_id\": $json.lead_id,\n  \"received_at\": $now.toUTC().toISO(),\n  \"source\": {\n    \"channel\": $json.channel,\n    \"raw_ref\": $json.raw_ref\n  },\n  \"contact\": {\n    \"email\": ($json.email ?? \"\").toLowerCase().trim(),\n    \"name\": ($json.name ?? \"\").trim()\n  },\n  \"message\": {\n    \"subject\": $json.subject ?? \"\",\n    \"body\": $json.body,\n    \"language\": \"unknown\"\n  },\n  \"qualification\": {\n    \"is_lead\": null,\n    \"intent\": null,\n    \"urgency\": null,\n    \"product_interest\": [],\n    \"confidence\": 0\n  },\n  \"enrichment\": {\n    \"is_customer\": false,\n    \"orders_count\": 0,\n    \"ltv\": 0,\n    \"last_order_at\": null,\n    \"tags\": []\n  },\n  \"draft\": {\n    \"reply_text\": \"\",\n    \"send_confidence\": 0,\n    \"guardrail_flags\": []\n  },\n  \"routing\": {\n    \"decision\": null,\n    \"decided_by\": null,\n    \"resolved_at\": null\n  },\n  \"pipeline\": {\n    \"errors\": [],\n    \"retries\": 0,\n    \"duration_ms\": 0\n  }\n} }}",
+        "options": {}
+      },
+      "id": "init-lead",
+      "name": "Init Lead",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1680,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Lightweight contract gate inside n8n. The AUTHORITATIVE validation is\n// ajv against schema/lead.schema.json in the repo (npm run validate) —\n// this catches wiring mistakes at runtime without importing ajv into n8n.\nconst lead = $json;\nconst errors = [];\nconst isStr = (v) => typeof v === 'string';\n\nif (lead.schema_version !== '1.0') errors.push('schema_version');\nif (!isStr(lead.lead_id) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lead.lead_id)) errors.push('lead_id');\nif (!isStr(lead.received_at) || isNaN(Date.parse(lead.received_at))) errors.push('received_at');\nif (!['gmail', 'webhook'].includes(lead.source?.channel)) errors.push('source.channel');\nif (!isStr(lead.source?.raw_ref) || !lead.source.raw_ref) errors.push('source.raw_ref');\nif (!isStr(lead.contact?.email)) errors.push('contact.email');\nif (!isStr(lead.contact?.name)) errors.push('contact.name');\nif (!isStr(lead.message?.subject)) errors.push('message.subject');\nif (!isStr(lead.message?.body) || !lead.message.body) errors.push('message.body');\nif (!['uk', 'ru', 'en', 'unknown'].includes(lead.message?.language)) errors.push('message.language');\nif (!Array.isArray(lead.pipeline?.errors) || typeof lead.pipeline?.retries !== 'number') errors.push('pipeline');\n\nreturn [{ json: { ...lead, _contract_ok: errors.length === 0, _contract_errors: errors } }];"
+      },
+      "id": "validate-lead-contract",
+      "name": "Validate Lead Contract",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1900,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._contract_ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-contract-valid",
+      "name": "Contract Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        2120,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { _contract_ok, _contract_errors, ...lead } = $json;\nreturn [{ json: lead }];"
+      },
+      "id": "strip-meta",
+      "name": "Strip Meta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2340,
+        40
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "handoff-qualifier",
+      "name": "Handoff → 02 Qualifier (M2)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2560,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "dlq-stub-contract",
+      "name": "DLQ Handoff (contract)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [
+        2340,
+        220
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Intake": {
+      "main": [
+        [
+          {
+            "node": "Extract Raw Body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Raw Body": {
+      "main": [
+        [
+          {
+            "node": "Compute HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute HMAC": {
+      "main": [
+        [
+          {
+            "node": "Hash Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hash Payload": {
+      "main": [
+        [
+          {
+            "node": "Verify & Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify & Parse": {
+      "main": [
+        [
+          {
+            "node": "Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Malformed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Malformed?": {
+      "main": [
+        [
+          {
+            "node": "DLQ Handoff (payload)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Reject",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 202 Accepted": {
+      "main": [
+        [
+          {
+            "node": "Generate Lead ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Gmail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Gmail": {
+      "main": [
+        [
+          {
+            "node": "Generate Lead ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Lead ID": {
+      "main": [
+        [
+          {
+            "node": "Init Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Init Lead": {
+      "main": [
+        [
+          {
+            "node": "Validate Lead Contract",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Lead Contract": {
+      "main": [
+        [
+          {
+            "node": "Contract Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contract Valid?": {
+      "main": [
+        [
+          {
+            "node": "Strip Meta",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DLQ Handoff (contract)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Strip Meta": {
+      "main": [
+        [
+          {
+            "node": "Handoff → 02 Qualifier (M2)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DLQ Handoff (payload)": {
+      "main": [
+        [
+          {
+            "node": "Respond 400 Bad Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

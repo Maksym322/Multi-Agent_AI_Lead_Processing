@@ -1,0 +1,390 @@
+{
+  "name": "LeadFlow · 02 Qualifier",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 02 Qualifier\n\n**Purpose:** fill `qualification.*` + detect `message.language` via LLM, with schema-enforced structured output.\n\n**Input contract:** schema-valid lead from 01 Intake (language = \"unknown\").\n\n**Output contract:** lead with `qualification.*` filled, `message.language` detected, `pipeline.retries` incremented by repair attempts. Spam → `routing.decision = \"discard\"` (short-circuit, decided_by = \"gate\").\n\n**Namespace exception (documented):** Qualifier is the designated writer of `message.language` — detection happens here, not at intake.\n\n**Setup after import:**\n1. Create an *Anthropic API* credential, assign it to **Call LLM** (predefined credential type on the HTTP Request node)\n2. Env: `LLM_MODEL` (defaults to claude-sonnet-4-6)\n3. Called via Execute Sub-workflow from the orchestrator; for manual testing, pin a sample lead on the trigger",
+        "height": 420,
+        "width": 460
+      },
+      "id": "sticky-overview-q",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Repair loop (→ M9 community node)\n\n`Validate LLM Output` implements the llm-guard pattern:\n\nparse → schema-check → on failure, feed the **exact validation errors + previous raw response** back into the prompt → retry.\n\nMax 2 repair retries (3 LLM calls total), then DLQ. Every error message is written to be actionable by the model (\"intent \\\"buy\\\" not in [purchase, support, ...]\"), because the error text IS the repair prompt.\n\nThis logic gets extracted verbatim into `n8n-nodes-llm-guard` in M9 — dogfooded here first.\n\nHTTP-level failures (429/500/timeout) are separate: node-level retry ×3 with backoff wait; final failure escalates to the global error handler (M7).",
+        "height": 400,
+        "width": 420,
+        "color": 4
+      },
+      "id": "sticky-repair-q",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -320
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "receive-lead-q",
+      "name": "Receive Lead",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Entry shape: lead object, optionally carrying _qual_attempt / _feedback\n// meta (present only on repair-loop iterations).\nconst { _qual_attempt = 0, _feedback = null, ...lead } = $json;\n\nconst SYSTEM = `You are the lead-qualification agent for a Ukrainian sneaker e-commerce store.\nAnalyze one inbound message and return ONLY a JSON object — no prose, no markdown fences.\n\nRequired JSON shape:\n{\n  \"is_lead\": boolean,\n  \"intent\": \"purchase\" | \"support\" | \"wholesale\" | \"spam\" | \"other\",\n  \"urgency\": \"low\" | \"med\" | \"high\",\n  \"product_interest\": string[],\n  \"confidence\": number,\n  \"language\": \"uk\" | \"ru\" | \"en\" | \"unknown\"\n}\n\nRules:\n- intent=purchase: wants to buy / asks availability, size, price, or delivery of a product.\n- intent=support: existing order issues — returns, exchanges, tracking, complaints.\n- intent=wholesale: bulk or B2B inquiries.\n- intent=spam: unsolicited promotion, SEO/marketing offers, crypto, mass mail. Spam implies is_lead=false.\n- intent=other: real human message that fits none of the above.\n- urgency=high: explicit time pressure or purchase-ready signals (\\\"сьогодні\\\", \\\"срочно\\\", \\\"ready to pay now\\\").\n- urgency=med: concrete product question without time pressure.\n- urgency=low: vague or general interest.\n- product_interest: product mentions close to verbatim, e.g. \\\"Jordan 4 Thunder EU43\\\"; [] if none.\n- language: detect from the BODY, not the subject. If mixed, pick the dominant one. Use \\\"unknown\\\" only if truly undecidable.\n- confidence: 0..1 over intent+urgency combined. Below 0.5 means you are guessing — be honest; low confidence routes to a human, a wrong confident answer reaches a customer.`;\n\nlet user = `Channel: ${lead.source?.channel}\\nSubject: ${lead.message?.subject || '(none)'}\\nBody:\\n${lead.message?.body}`;\n\nif (_feedback) {\n  user += `\\n\\n--- REPAIR INSTRUCTIONS ---\\nYour previous response failed validation.\\nErrors: ${_feedback.errors.join('; ')}\\nYour previous response was:\\n${(_feedback.previous_raw || '').slice(0, 1200)}\\nReturn ONLY the corrected JSON object.`;\n}\n\nreturn [{ json: { ...lead, _qual_attempt, _system: SYSTEM, _user: user } }];"
+      },
+      "id": "build-prompt-q",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "anthropicApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.LLM_MODEL || 'claude-sonnet-4-6', max_tokens: 1024, temperature: 0, system: $json._system, messages: [{ role: 'user', content: $json._user }] }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "call-llm-q",
+      "name": "Call LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        380,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// llm-guard pattern (extracted into the M9 community node later):\n// parse -> schema-check -> on failure emit PRECISE, ACTIONABLE errors,\n// because the error text is injected into the repair prompt verbatim.\nconst resp = $json;\nconst built = $('Build Prompt').first().json;\nconst { _system, _user, _qual_attempt = 0, _feedback, ...lead } = built;\n\nconst raw = (resp.content?.[0]?.text ?? '').toString();\nconst errors = [];\nlet q = null;\n\n// tolerate fences / preamble: take the outermost {...}\nlet candidate = raw.trim().replace(/^```(json)?/i, '').replace(/```$/, '').trim();\nconst start = candidate.indexOf('{');\nconst end = candidate.lastIndexOf('}');\nif (start === -1 || end === -1 || end <= start) {\n  errors.push('no JSON object found in response');\n} else {\n  candidate = candidate.slice(start, end + 1);\n  try { q = JSON.parse(candidate); }\n  catch (e) { errors.push('invalid JSON: ' + e.message); }\n}\n\nif (q) {\n  if (typeof q.is_lead !== 'boolean') errors.push('is_lead must be a boolean (true/false, not a string)');\n  if (!['purchase', 'support', 'wholesale', 'spam', 'other'].includes(q.intent)) errors.push(`intent \"${q.intent}\" not in [purchase, support, wholesale, spam, other]`);\n  if (!['low', 'med', 'high'].includes(q.urgency)) errors.push(`urgency \"${q.urgency}\" not in [low, med, high]`);\n  if (typeof q.product_interest === 'string') q.product_interest = [q.product_interest]; // lenient coercion, logged by shape\n  if (!Array.isArray(q.product_interest) || q.product_interest.some((x) => typeof x !== 'string')) errors.push('product_interest must be an array of strings');\n  if (typeof q.confidence !== 'number' || Number.isNaN(q.confidence) || q.confidence < 0 || q.confidence > 1) errors.push('confidence must be a number between 0 and 1');\n  if (!['uk', 'ru', 'en', 'unknown'].includes(q.language)) errors.push(`language \"${q.language}\" not in [uk, ru, en, unknown]`);\n  if (q.intent === 'spam' && q.is_lead !== false) errors.push('intent=spam requires is_lead=false');\n}\n\nif (errors.length) {\n  return [{ json: { ...lead, _valid: false, _qual_attempt, _errors: errors, _raw: raw } }];\n}\n\nreturn [{ json: {\n  ...lead,\n  _valid: true,\n  _qual_attempt,\n  _qualification: {\n    is_lead: q.is_lead,\n    intent: q.intent,\n    urgency: q.urgency,\n    product_interest: q.product_interest,\n    confidence: q.confidence\n  },\n  _language: q.language\n} }];"
+      },
+      "id": "validate-llm-q",
+      "name": "Validate LLM Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._valid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-valid-q",
+      "name": "Output Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        820,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { _valid, _qual_attempt = 0, _qualification, _language, _errors, _raw, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  message: { ...lead.message, language: _language },\n  qualification: _qualification,\n  pipeline: { ...lead.pipeline, retries: (lead.pipeline?.retries ?? 0) + _qual_attempt }\n} }];"
+      },
+      "id": "merge-qualification-q",
+      "name": "Merge Qualification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.qualification.intent }}",
+              "value2": "spam"
+            }
+          ]
+        }
+      },
+      "id": "if-spam-q",
+      "name": "Spam?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1260,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Short-circuit: the ONE routing decision made before the Router (M6).\n// Documented gate decision — spam never reaches Enrichment/Drafter.\nconst lead = $json;\nreturn [{ json: {\n  ...lead,\n  routing: { decision: 'discard', decided_by: 'gate', resolved_at: new Date().toISOString() }\n} }];"
+      },
+      "id": "mark-discard-q",
+      "name": "Mark Discard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        20
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "spam-sink-q",
+      "name": "Spam Sink (short-circuit)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1700,
+        20
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "return-lead-q",
+      "name": "Return Lead",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1480,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json._qual_attempt }}",
+              "operation": "smaller",
+              "value2": 2
+            }
+          ]
+        }
+      },
+      "id": "if-retries-left-q",
+      "name": "Retries Left?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        820,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Repair-loop iteration: bump the attempt counter and package the exact\n// validation errors + previous raw response as feedback for Build Prompt.\nconst { _valid, _errors, _raw, _qual_attempt = 0, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  _qual_attempt: _qual_attempt + 1,\n  _feedback: { errors: _errors, previous_raw: _raw }\n} }];"
+      },
+      "id": "increment-attempt-q",
+      "name": "Increment Attempt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "dlq-stub-q",
+      "name": "DLQ Handoff",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Receive Lead": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Call LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call LLM": {
+      "main": [
+        [
+          {
+            "node": "Validate LLM Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate LLM Output": {
+      "main": [
+        [
+          {
+            "node": "Output Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Output Valid?": {
+      "main": [
+        [
+          {
+            "node": "Merge Qualification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Retries Left?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Qualification": {
+      "main": [
+        [
+          {
+            "node": "Spam?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Spam?": {
+      "main": [
+        [
+          {
+            "node": "Mark Discard",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Discard": {
+      "main": [
+        [
+          {
+            "node": "Spam Sink (short-circuit)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retries Left?": {
+      "main": [
+        [
+          {
+            "node": "Increment Attempt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "DLQ Handoff",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Increment Attempt": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

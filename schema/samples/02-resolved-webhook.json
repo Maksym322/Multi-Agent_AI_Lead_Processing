@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "lead_id": "a2b3c4d5-e6f7-4a8b-9c0d-1e2f3a4b5c6e",
+  "received_at": "2026-07-03T11:02:07Z",
+  "source": {
+    "channel": "webhook",
+    "raw_ref": "sha256:9f2c1e7ab4d8830f5a6e21c9d47b3e0a8c5d2f1b6e9a0c3d7f4b8e1a5c2d9f0e"
+  },
+  "contact": {
+    "email": "olga.k@ukr.net",
+    "name": "Olga"
+  },
+  "message": {
+    "subject": "",
+    "body": "Здравствуйте, заказывала у вас NB 550, хочу еще одни, есть 38 размер белые?",
+    "language": "ru"
+  },
+  "qualification": {
+    "is_lead": true,
+    "intent": "purchase",
+    "urgency": "med",
+    "product_interest": ["New Balance 550 white EU38"],
+    "confidence": 0.94
+  },
+  "enrichment": {
+    "is_customer": true,
+    "orders_count": 3,
+    "ltv": 12450,
+    "last_order_at": "2026-05-18T14:33:00Z",
+    "tags": ["repeat", "vip"]
+  },
+  "draft": {
+    "reply_text": "Ольга, здравствуйте! Рады снова вас видеть 🙌 NB 550 белые в 38 размере есть в наличии. Оформить заказ можно по ссылке в каталоге или прямо здесь — напишите, и зарезервируем пару за вами.",
+    "send_confidence": 0.93,
+    "guardrail_flags": []
+  },
+  "routing": {
+    "decision": "auto_send",
+    "decided_by": "gate",
+    "resolved_at": "2026-07-03T11:02:19Z"
+  },
+  "pipeline": {
+    "errors": [],
+    "retries": 0,
+    "duration_ms": 11834
+  }
+}

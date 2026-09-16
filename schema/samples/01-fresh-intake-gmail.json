@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "lead_id": "6f1d2c3a-8b4e-4f5a-9c7d-1e2f3a4b5c6d",
+  "received_at": "2026-07-03T09:14:22Z",
+  "source": {
+    "channel": "gmail",
+    "raw_ref": "<CAF+xyz123@mail.gmail.com>"
+  },
+  "contact": {
+    "email": "ivan.petrenko@gmail.com",
+    "name": "Ivan Petrenko"
+  },
+  "message": {
+    "subject": "Наявність Jordan 4",
+    "body": "Добрий день! Чи є в наявності Jordan 4 Thunder 43 розмір? І скільки доставка до Львова?",
+    "language": "unknown"
+  },
+  "qualification": {
+    "is_lead": null,
+    "intent": null,
+    "urgency": null,
+    "product_interest": [],
+    "confidence": 0
+  },
+  "enrichment": {
+    "is_customer": false,
+    "orders_count": 0,
+    "ltv": 0,
+    "last_order_at": null,
+    "tags": []
+  },
+  "draft": {
+    "reply_text": "",
+    "send_confidence": 0,
+    "guardrail_flags": []
+  },
+  "routing": {
+    "decision": null,
+    "decided_by": null,
+    "resolved_at": null
+  },
+  "pipeline": {
+    "errors": [],
+    "retries": 0,
+    "duration_ms": 0
+  }
+}

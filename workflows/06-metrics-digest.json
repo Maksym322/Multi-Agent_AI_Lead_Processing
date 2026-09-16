@@ -1,0 +1,154 @@
+{
+  "name": "LeadFlow · 06 Metrics Digest",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 06 Metrics Digest (daily)\n\nEvery evening: reads the `shadow` tab → computes 24h lead metrics (volume, auto-resolve %, agreement, p95 latency, guardrail flags, language mix) → pulls per-agent run stats from the n8n API (each agent is a sub-workflow, so the executions API already has per-agent durations — no schema change needed) → one Telegram digest.\n\n**Degrades, never dies:** Sheets read and both API calls are continue-on-error — a broken source becomes a line in the digest, not a missing digest.\n\n**Setup after import:**\n1. Sheets credential on **Read Shadow Rows** · Telegram credential on **Send Digest**\n2. Env: `N8N_BASE_URL`, `N8N_API_KEY`, `TELEGRAM_ALERT_CHAT_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID`\n3. Verify the Schedule Trigger fires at 20:00 (rule shape varies slightly by n8n version)\n4. Settings → Error Workflow → `LeadFlow · 00 Error Handler`",
+        "height": 460,
+        "width": 470
+      },
+      "id": "sticky-md",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-60, -340]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 20,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-md",
+      "name": "Daily 20:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-60, 220]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEETS_SPREADSHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "shadow",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "read-shadow-md",
+      "name": "Read Shadow Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [160, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs over ALL rows returned by the sheet read. Computes the 24h window\n// + all-time totals. Sheet unreachable -> zeroed metrics with a note.\nconst rows = (items ?? []).map((i) => i.json).filter((r) => r && r.ts && !r.error);\nconst sheetOk = !(items?.length === 1 && items[0].json?.error);\nconst now = Date.now();\nconst DAY = 24 * 3600 * 1000;\nconst day = rows.filter((r) => now - Date.parse(r.ts) <= DAY);\n\nconst by = (arr, key) => arr.reduce((a, r) => { const k = String(r[key] ?? ''); a[k] = (a[k] || 0) + 1; return a; }, {});\nconst outcomes = by(day, 'outcome');\nconst langs = by(day, 'language');\nconst intents = by(day, 'intent');\n\nconst discarded = outcomes.discarded || 0;\nconst autoSent = outcomes.auto_sent || 0;\nconst approved = outcomes.approved || 0;\nconst edited = outcomes.edited || 0;\nconst rejected = outcomes.rejected || 0;\nconst expired = outcomes.expired || 0;\nconst nonDiscard = day.length - discarded;\nconst human = approved + edited + rejected;\n\nconst durations = day.map((r) => Number(r.duration_ms)).filter((d) => d > 0).sort((a, b) => a - b);\nconst pct = (arr, p) => arr.length ? arr[Math.max(0, Math.ceil(p * arr.length) - 1)] : 0;\nconst avg = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : 0;\n\nconst flagged = day.filter((r) => String(r.guardrail_flags ?? '').trim() !== '').length;\n\nreturn [{ json: { _m: {\n  sheet_ok: sheetOk,\n  day_total: day.length,\n  discarded, auto_sent: autoSent, approved, edited, rejected, expired,\n  non_discard: nonDiscard,\n  auto_resolve_pct: nonDiscard ? Math.round((autoSent / nonDiscard) * 100) : 0,\n  agreement_pct: human ? Math.round((approved / human) * 100) : null,\n  human,\n  flagged,\n  avg_ms: avg,\n  p95_ms: pct(durations, 0.95),\n  langs, intents,\n  all_time: rows.length\n} } }];"
+      },
+      "id": "compute-md",
+      "name": "Compute Daily Metrics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 220]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.N8N_BASE_URL || 'http://localhost:5678').replace(/\\/$/, '') }}/api/v1/workflows?limit=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-API-KEY", "value": "={{ $env.N8N_API_KEY }}" }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "fetch-wf-md",
+      "name": "Fetch Workflows",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [600, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.N8N_BASE_URL || 'http://localhost:5678').replace(/\\/$/, '') }}/api/v1/executions?limit=250",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-API-KEY", "value": "={{ $env.N8N_API_KEY }}" }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "fetch-exec-md",
+      "name": "Fetch Executions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [820, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble the digest. Plain text, markdown-stripped, underscores humanized\n// (the M6 lesson). Missing sources become lines, not missing digests.\nconst m = $('Compute Daily Metrics').first().json._m;\nconst wfResp = $('Fetch Workflows').first().json;\nconst exResp = $json;\nconst now = Date.now();\nconst DAY = 24 * 3600 * 1000;\n\nlet agentLines = [];\nconst wfs = Array.isArray(wfResp?.data) ? wfResp.data : null;\nconst exs = Array.isArray(exResp?.data) ? exResp.data : null;\nif (wfs && exs) {\n  const nameById = {};\n  for (const w of wfs) if ((w.name || '').startsWith('LeadFlow')) nameById[w.id] = w.name.replace('LeadFlow · ', '');\n  const perAgent = {};\n  for (const e of exs) {\n    const name = nameById[e.workflowId];\n    if (!name) continue;\n    if (!e.startedAt || now - Date.parse(e.startedAt) > DAY) continue;\n    const a = (perAgent[name] = perAgent[name] || { runs: 0, errors: 0, durs: [] });\n    a.runs++;\n    if (e.status === 'error') a.errors++;\n    if (e.status === 'success' && e.stoppedAt) a.durs.push(Date.parse(e.stoppedAt) - Date.parse(e.startedAt));\n  }\n  agentLines = Object.entries(perAgent).sort().map(([name, a]) => {\n    const avg = a.durs.length ? (a.durs.reduce((x, y) => x + y, 0) / a.durs.length / 1000).toFixed(1) : '—';\n    return `${name}: ${a.runs} runs · ${a.errors} err · avg ${avg}s`;\n  });\n  if (!agentLines.length) agentLines = ['no LeadFlow executions in 24h'];\n} else {\n  agentLines = ['n8n API unavailable — per-agent stats skipped'];\n}\n\nconst s = (v) => String(v ?? '').replace(/[*_`\\[\\]]/g, ' ');\nconst dist = (obj) => Object.entries(obj || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${s(k) || '?'} ${v}`).join(' · ') || '—';\n\nconst lines = [\n  `📊 LeadFlow digest — ${new Date().toISOString().slice(0, 10)}`,\n  ``,\n  `── Last 24h ──`,\n  `Leads: ${m.day_total} (${m.discarded} discarded)`,\n  `Auto-sent: ${m.auto_sent} (${m.auto_resolve_pct}% of non-spam)`,\n  `Human: ✅${m.approved} ✏️${m.edited} ❌${m.rejected} ⏰${m.expired}` + (m.agreement_pct !== null ? ` (agreement ${m.agreement_pct}%)` : ''),\n  `Guardrail flags: ${m.flagged}`,\n  `Latency: avg ${(m.avg_ms / 1000).toFixed(1)}s · p95 ${(m.p95_ms / 1000).toFixed(1)}s`,\n  `Langs: ${dist(m.langs)}`,\n  `Intents: ${dist(m.intents)}`,\n  m.sheet_ok ? '' : '⚠ shadow sheet unreachable — 24h numbers may be incomplete',\n  ``,\n  `── Agents 24h ──`,\n  ...agentLines,\n  ``,\n  `── All-time ──`,\n  `Rows logged: ${m.all_time}`\n].filter((l) => l !== '');\n\nreturn [{ json: { _digest: lines.join('\\n') } }];"
+      },
+      "id": "build-digest-md",
+      "name": "Build Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1040, 220]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_ALERT_CHAT_ID }}",
+        "text": "={{ $json._digest }}",
+        "additionalFields": {}
+      },
+      "id": "send-digest-md",
+      "name": "Send Digest",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1260, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Daily 20:00": {
+      "main": [[{ "node": "Read Shadow Rows", "type": "main", "index": 0 }]]
+    },
+    "Read Shadow Rows": {
+      "main": [[{ "node": "Compute Daily Metrics", "type": "main", "index": 0 }]]
+    },
+    "Compute Daily Metrics": {
+      "main": [[{ "node": "Fetch Workflows", "type": "main", "index": 0 }]]
+    },
+    "Fetch Workflows": {
+      "main": [[{ "node": "Fetch Executions", "type": "main", "index": 0 }]]
+    },
+    "Fetch Executions": {
+      "main": [[{ "node": "Build Digest", "type": "main", "index": 0 }]]
+    },
+    "Build Digest": {
+      "main": [[{ "node": "Send Digest", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false }
+}

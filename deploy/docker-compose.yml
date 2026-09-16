@@ -1,0 +1,35 @@
+# LeadFlow n8n deployment. Run from repo root:
+#   docker compose -f deploy/docker-compose.yml --env-file .env up -d
+# Then open http://localhost:5678
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # n8n core
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - GENERIC_TIMEZONE=Europe/Kyiv
+      - N8N_PAYLOAD_SIZE_MAX=16
+      # LeadFlow config (read via $env in workflows)
+      - WEBHOOK_HMAC_SECRET=${WEBHOOK_HMAC_SECRET}
+      - WEBHOOK_MAX_PAYLOAD_KB=${WEBHOOK_MAX_PAYLOAD_KB}
+      - WEBHOOK_RATE_LIMIT_PER_MIN=${WEBHOOK_RATE_LIMIT_PER_MIN}
+      - LLM_MODEL=${LLM_MODEL}
+      - DRAFT_MAX_CHARS=${DRAFT_MAX_CHARS}
+      - VIP_LTV_THRESHOLD=${VIP_LTV_THRESHOLD}
+      - SHOPIFY_SHOP_SUBDOMAIN=${SHOPIFY_SHOP_SUBDOMAIN}
+      - SHOPIFY_API_VERSION=${SHOPIFY_API_VERSION}
+      - TELEGRAM_REVIEW_CHAT_ID=${TELEGRAM_REVIEW_CHAT_ID}
+      - TELEGRAM_ALERT_CHAT_ID=${TELEGRAM_ALERT_CHAT_ID}
+      - GOOGLE_SHEETS_SPREADSHEET_ID=${GOOGLE_SHEETS_SPREADSHEET_ID}
+      - LANGFUSE_HOST=${LANGFUSE_HOST}
+      - AUTO_SEND_ENABLED=${AUTO_SEND_ENABLED}
+      - AUTO_SEND_CONFIDENCE_THRESHOLD=${AUTO_SEND_CONFIDENCE_THRESHOLD}
+      - N8N_BASE_URL=${N8N_BASE_URL}
+      - N8N_API_KEY=${N8N_API_KEY}
+    volumes:
+      - n8n_data:/home/node/.n8n
+volumes:
+  n8n_data:

@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "lead_id": "b3c4d5e6-f7a8-4b9c-8d0e-2f3a4b5c6d7f",
+  "received_at": "2026-07-03T12:40:51Z",
+  "source": {
+    "channel": "gmail",
+    "raw_ref": "<CAF+abc987@mail.gmail.com>"
+  },
+  "contact": {
+    "email": "wholesale.buyer@example.com",
+    "name": "Andrii"
+  },
+  "message": {
+    "subject": "Wholesale inquiry",
+    "body": "Hi, do you offer wholesale pricing for bulk sneaker orders? Looking at 50+ pairs monthly.",
+    "language": "en"
+  },
+  "qualification": {
+    "is_lead": true,
+    "intent": "wholesale",
+    "urgency": "high",
+    "product_interest": [],
+    "confidence": 0.97
+  },
+  "enrichment": null,
+  "draft": {
+    "reply_text": "Hi Andrii, thanks for reaching out! We do work with wholesale partners. Could you share which models you're most interested in and your target volumes? We'll get back with terms within one business day.",
+    "send_confidence": 0.55,
+    "guardrail_flags": []
+  },
+  "routing": {
+    "decision": "human_review",
+    "decided_by": "gate",
+    "resolved_at": null
+  },
+  "pipeline": {
+    "errors": [
+      {
+        "agent": "03-enrichment",
+        "node": "Shopify Customer Lookup",
+        "message": "429 Too Many Requests after 3 retries with backoff",
+        "at": "2026-07-03T12:41:12Z"
+      }
+    ],
+    "retries": 3,
+    "duration_ms": 0
+  }
+}

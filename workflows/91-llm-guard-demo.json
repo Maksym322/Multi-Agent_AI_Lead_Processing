@@ -1,0 +1,81 @@
+{
+  "name": "LeadFlow · 91 LLM Guard Demo",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 91 LLM Guard Demo (dogfooding)\n\n**Requires:** Settings → Community Nodes → install `n8n-nodes-llm-guard`.\n\nCredential-free demo of the repair loop: **Mock LLM** returns broken output on attempt 0 (`intent: \"buy\"`, confidence out of range) and — because the guard's repair prompt is fed back — corrected output on attempt 1.\n\nRun it manually and read the execution log: prompt → guard (Repair, with actionable errors) → prompt WITH repair block → guard (Valid). That visibility is the point.\n\nThe same loop, hand-rolled before extraction, lives in `02-qualifier.json` and `04-drafter.json` — this node is that logic packaged.",
+        "height": 380,
+        "width": 460
+      },
+      "id": "sticky-demo",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-60, -280]
+    },
+    {
+      "parameters": {},
+      "id": "manual-demo",
+      "name": "Run Demo",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [-60, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Stands in for your HTTP Request -> LLM. Reads the guard's attempt counter\n// and repairPrompt from the item, exactly like a real loop would.\nconst attempt = $json._guard_attempt ?? 0;\nconst basePrompt = 'Classify this message. Return ONLY JSON {intent, confidence}.';\nconst prompt = $json.repairPrompt ? basePrompt + '\\n\\n' + $json.repairPrompt : basePrompt;\n\n// attempt 0: two schema violations. attempt 1+: fixed (as a repaired model would).\nconst text = attempt === 0\n  ? 'Sure! Here is the classification:\\n```json\\n{\"intent\": \"buy\", \"confidence\": 1.5}\\n```'\n  : '{\"intent\": \"purchase\", \"confidence\": 0.92}';\n\nreturn [{ json: { ...$json, prompt_sent: prompt, llm_text: text } }];"
+      },
+      "id": "mock-llm-demo",
+      "name": "Mock LLM",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [160, 200]
+    },
+    {
+      "parameters": {
+        "text": "={{ $json.llm_text }}",
+        "schema": "{\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\"intent\", \"confidence\"],\n  \"properties\": {\n    \"intent\": { \"type\": \"string\", \"enum\": [\"purchase\", \"support\", \"spam\"] },\n    \"confidence\": { \"type\": \"number\", \"minimum\": 0, \"maximum\": 1 }\n  }\n}",
+        "options": {}
+      },
+      "id": "guard-demo",
+      "name": "LLM Guard",
+      "type": "n8n-nodes-llm-guard.llmGuard",
+      "typeVersion": 1,
+      "position": [380, 200]
+    },
+    {
+      "parameters": {},
+      "id": "valid-demo",
+      "name": "Use Parsed Data",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [620, 60]
+    },
+    {
+      "parameters": {},
+      "id": "failed-demo",
+      "name": "To DLQ",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [620, 340]
+    }
+  ],
+  "connections": {
+    "Run Demo": {
+      "main": [[{ "node": "Mock LLM", "type": "main", "index": 0 }]]
+    },
+    "Mock LLM": {
+      "main": [[{ "node": "LLM Guard", "type": "main", "index": 0 }]]
+    },
+    "LLM Guard": {
+      "main": [
+        [{ "node": "Use Parsed Data", "type": "main", "index": 0 }],
+        [{ "node": "Mock LLM", "type": "main", "index": 0 }],
+        [{ "node": "To DLQ", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": true }
+}

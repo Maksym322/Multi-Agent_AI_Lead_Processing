@@ -1,0 +1,247 @@
+{
+  "name": "LeadFlow · 90 Eval Harness",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 90 Eval Harness (tooling, not pipeline)\n\nReplays one golden-set lead through **02 Qualifier → 04 Drafter** and responds with the final lead JSON. Driven by `eval/run.js` (`npm run eval`).\n\n**Enrichment is a FIXTURE** from the payload — 03/Shopify is deliberately bypassed: the eval measures the LLM steps deterministically, not Shopify uptime.\n\n**⚠ Setup after import (required):**\n1. Open **Run Qualifier** → select workflow `LeadFlow · 02 Qualifier` from the dropdown\n2. Open **Run Drafter** → select `LeadFlow · 04 Drafter`\n(Workflow IDs are instance-specific and cannot ship in the export.)\n3. Same env as 01: `WEBHOOK_HMAC_SECRET`\n4. Activate. URL: `{N8N_BASE_URL}/webhook/leadflow-eval`\n\nPayload: `{ golden_id, channel, contact, message, enrichment }`, HMAC-signed like 01.",
+        "height": 460,
+        "width": 460
+      },
+      "id": "sticky-eval-h",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-40, -320]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadflow-eval",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "eval-webhook-h",
+      "name": "Eval Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [-40, 240],
+      "webhookId": "leadflow-eval"
+    },
+    {
+      "parameters": {
+        "mode": "binaryToJson",
+        "destinationKey": "raw_body",
+        "options": {
+          "encoding": "utf-8",
+          "jsonParse": false,
+          "keepSource": true,
+          "setAllData": false
+        }
+      },
+      "id": "extract-raw-h",
+      "name": "Extract Raw Body",
+      "type": "n8n-nodes-base.moveBinaryData",
+      "typeVersion": 1,
+      "position": [180, 240]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.raw_body }}",
+        "dataPropertyName": "computed_signature",
+        "secret": "={{ $env.WEBHOOK_HMAC_SECRET }}"
+      },
+      "id": "compute-hmac-h",
+      "name": "Compute HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [380, 240]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Verify signature (same timing-safe pattern as 01) and build a full\n// schema-shaped lead with FIXTURE enrichment from the payload.\nconst wh = $('Eval Webhook').first().json;\nconst headers = wh.headers ?? {};\nconst raw = ($json.raw_body ?? '').toString();\nconst computed = ($json.computed_signature ?? '').toString().toLowerCase();\n\nlet sig = (headers['x-leadflow-signature'] ?? '').toString().trim().toLowerCase();\nif (sig.startsWith('sha256=')) sig = sig.slice(7);\nfunction timingSafeEqual(a, b) {\n  if (a.length !== b.length) return false;\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\nif (!sig || !computed || !timingSafeEqual(sig, computed)) {\n  return [{ json: { ok: false } }];\n}\n\nlet p;\ntry { p = JSON.parse(raw); } catch (e) { return [{ json: { ok: false } }]; }\n\n// uuid via Math.random is acceptable for EVAL leads only — they never enter\n// the production pipeline or DLQ.\nfunction uuid() {\n  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {\n    const r = (Math.random() * 16) | 0;\n    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);\n  });\n}\n\nreturn [{ json: {\n  ok: true,\n  schema_version: '1.0',\n  lead_id: uuid(),\n  received_at: new Date().toISOString(),\n  source: { channel: p.channel === 'gmail' ? 'gmail' : 'webhook', raw_ref: 'eval:' + (p.golden_id ?? 'unknown') },\n  contact: { email: (p.contact?.email ?? '').toLowerCase().trim(), name: (p.contact?.name ?? '').trim() },\n  message: { subject: p.message?.subject ?? '', body: p.message?.body ?? '(empty)', language: 'unknown' },\n  qualification: { is_lead: null, intent: null, urgency: null, product_interest: [], confidence: 0 },\n  enrichment: p.enrichment ?? { is_customer: false, orders_count: 0, ltv: 0, last_order_at: null, tags: [] },\n  draft: { reply_text: '', send_confidence: 0, guardrail_flags: [] },\n  routing: { decision: null, decided_by: null, resolved_at: null },\n  pipeline: { errors: [], retries: 0, duration_ms: 0 }\n} }];"
+      },
+      "id": "verify-build-h",
+      "name": "Verify & Build Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [580, 240]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-auth-h",
+      "name": "Auth OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [780, 240]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: 'invalid_signature_or_payload' }) }}",
+        "options": {
+          "responseCode": 401,
+          "responseHeaders": {
+            "entries": [
+              { "name": "content-type", "value": "application/json" }
+            ]
+          }
+        }
+      },
+      "id": "respond-401-h",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1000, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "// The 'ok' flag did its job at the gate — strip it so sub-workflows get a\n// pure schema-shaped lead.\nconst { ok, ...lead } = $json;\nreturn [{ json: lead }];"
+      },
+      "id": "strip-ok-h",
+      "name": "Strip Gate Flag",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 160]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 02 Qualifier"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "run-qualifier-h",
+      "name": "Run Qualifier",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [1200, 160]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.routing.decision }}",
+              "value2": "discard"
+            }
+          ]
+        }
+      },
+      "id": "if-discarded-h",
+      "name": "Discarded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1400, 160]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              { "name": "content-type", "value": "application/json" }
+            ]
+          }
+        }
+      },
+      "id": "respond-discarded-h",
+      "name": "Respond Discarded",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1620, 60]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 04 Drafter"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "run-drafter-h",
+      "name": "Run Drafter",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [1620, 260]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              { "name": "content-type", "value": "application/json" }
+            ]
+          }
+        }
+      },
+      "id": "respond-final-h",
+      "name": "Respond Final",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1840, 260]
+    }
+  ],
+  "connections": {
+    "Eval Webhook": {
+      "main": [[{ "node": "Extract Raw Body", "type": "main", "index": 0 }]]
+    },
+    "Extract Raw Body": {
+      "main": [[{ "node": "Compute HMAC", "type": "main", "index": 0 }]]
+    },
+    "Compute HMAC": {
+      "main": [[{ "node": "Verify & Build Lead", "type": "main", "index": 0 }]]
+    },
+    "Verify & Build Lead": {
+      "main": [[{ "node": "Auth OK?", "type": "main", "index": 0 }]]
+    },
+    "Auth OK?": {
+      "main": [
+        [{ "node": "Strip Gate Flag", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401", "type": "main", "index": 0 }]
+      ]
+    },
+    "Strip Gate Flag": {
+      "main": [[{ "node": "Run Qualifier", "type": "main", "index": 0 }]]
+    },
+    "Run Qualifier": {
+      "main": [[{ "node": "Discarded?", "type": "main", "index": 0 }]]
+    },
+    "Discarded?": {
+      "main": [
+        [{ "node": "Respond Discarded", "type": "main", "index": 0 }],
+        [{ "node": "Run Drafter", "type": "main", "index": 0 }]
+      ]
+    },
+    "Run Drafter": {
+      "main": [[{ "node": "Respond Final", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false }
+}

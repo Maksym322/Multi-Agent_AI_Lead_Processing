@@ -1,0 +1,539 @@
+{
+  "name": "LeadFlow · 05 Router",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 05 Router\n\n**Purpose:** final routing. Computes the gate decision (EXACT mirror of `eval/gate.js` — parity is machine-tested), applies the kill switch, and either auto-sends, sends a Telegram review card, or logs a discard.\n\n**Shadow mode = `AUTO_SEND_ENABLED=false` (default):** the gate decision is still computed and LOGGED, but everything non-spam goes to human review. The shadow sheet accumulates (gate_decision, human outcome) pairs — that data picks the threshold. Kill switch off→on requires NO workflow edit.\n\n**Setup after import:**\n1. Telegram credential on **Send Review Card**\n2. Gmail credential on **Send Reply** (send scope)\n3. Google Sheets credential on **Append Log Row** (spreadsheet needs a `shadow` tab with header row: ts, lead_id, channel, language, intent, urgency, qual_confidence, send_confidence, guardrail_flags, gate_decision, outcome, duration_ms)\n4. Env: `AUTO_SEND_ENABLED`, `AUTO_SEND_CONFIDENCE_THRESHOLD`, `TELEGRAM_REVIEW_CHAT_ID`, `GOOGLE_SHEETS_SPREADSHEET_ID`\n5. Check **Wait for Decision** → Limit Wait Time ≈ 48h (shape varies by n8n version — verify in UI)",
+        "height": 520,
+        "width": 480
+      },
+      "id": "sticky-overview-r",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -420
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### The Wait-node round trip\n\n1. **Prep Review Card** builds sanitized plain text (markdown chars stripped from user content — unbalanced `*_` in a customer message would 400 the Telegram API and strand the lead)\n2. **Send Review Card** posts it with 3 URL buttons pointing at `{{ $execution.resumeUrl }}?outcome=approved|edited|rejected`\n3. **Wait for Decision** pauses the execution mid-flight\n4. Tapping a button (works from a phone browser) resumes it; the query param becomes the outcome. No tap in 48h → `expired`\n\nSemantics: *approved* = draft sent as-is by human · *edited* = sent with edits · *rejected* = not usable. Agreement rate = approved / (approved+edited+rejected) per confidence bucket → `node scripts/analyze-shadow.js` recommends the threshold.\n\nGmail failure on the auto path falls back to the review path — a send error must produce a review card, not a lost lead.",
+        "height": 480,
+        "width": 440,
+        "color": 4
+      },
+      "id": "sticky-wait-r",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        460,
+        -420
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "receive-lead-r",
+      "name": "Receive Lead",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// MIRRORS eval/gate.js — keep in sync. Parity is enforced by\n// scripts/simulate-router.test.js, which runs both against the same grid.\nconst lead = $json;\nfunction gate(l, threshold) {\n  if (l?.routing?.decision === 'discard') return 'discard';\n  if (!l?.draft || typeof l.draft.send_confidence !== 'number') return 'human_review';\n  if ((l.message?.language ?? 'unknown') === 'unknown') return 'human_review';\n  if ((l.draft.guardrail_flags ?? []).length > 0) return 'human_review';\n  return l.draft.send_confidence >= threshold ? 'auto_send' : 'human_review';\n}\n\nconst threshold = parseFloat($env.AUTO_SEND_CONFIDENCE_THRESHOLD || '0.9');\nconst killSwitchOn = ($env.AUTO_SEND_ENABLED || 'false').toString().toLowerCase() === 'true';\nconst gate_decision = gate(lead, threshold);\n\n// Kill switch: the gate decision is COMPUTED and LOGGED either way (that IS\n// the shadow-mode data); it only takes effect when enabled.\nlet path;\nif (gate_decision === 'discard') path = 'discard';\nelse if (gate_decision === 'auto_send' && killSwitchOn) path = 'auto';\nelse path = 'review';\n\nreturn [{ json: { ...lead, _gate_decision: gate_decision, _path: path, _threshold: threshold } }];"
+      },
+      "id": "apply-gate-r",
+      "name": "Apply Gate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json._path }}",
+              "value2": "discard"
+            }
+          ]
+        }
+      },
+      "id": "if-discard-r",
+      "name": "Discarded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        320,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Spam was resolved by the Qualifier gate; the Router only stamps duration\n// and logs the row.\nconst j = $json;\nreturn [{ json: {\n  ...j,\n  pipeline: { ...j.pipeline, duration_ms: Math.max(0, Date.now() - Date.parse(j.received_at)) },\n  _human_outcome: 'discarded'\n} }];"
+      },
+      "id": "mark-discarded-r",
+      "name": "Mark Discarded",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json._path }}",
+              "value2": "auto"
+            }
+          ]
+        }
+      },
+      "id": "if-auto-r",
+      "name": "Auto Path?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        540,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.contact.email }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-email-r",
+      "name": "Has Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        760,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.contact.email }}",
+        "subject": "={{ $json.message.subject ? 'Re: ' + $json.message.subject : 'Ваше звернення' }}",
+        "emailType": "text",
+        "message": "={{ $json.draft.reply_text }}",
+        "options": {}
+      },
+      "id": "send-reply-r",
+      "name": "Send Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        980,
+        120
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gmail node output replaced the item json — rebuild from Apply Gate.\nconst src = $('Apply Gate').first().json;\nconst { _path, _threshold, ...lead } = src;\nconst now = new Date().toISOString();\nreturn [{ json: {\n  ...lead,\n  routing: { decision: 'auto_send', decided_by: 'gate', resolved_at: now },\n  pipeline: { ...lead.pipeline, duration_ms: Math.max(0, Date.now() - Date.parse(lead.received_at)) },\n  _human_outcome: 'auto_sent'\n} }];"
+      },
+      "id": "mark-auto-r",
+      "name": "Mark Auto-Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the plain-text review card. User content is sanitized: unbalanced\n// markdown chars in a customer message would 400 the Telegram API, the\n// message would never send, and the Wait node would never be reached.\nconst j = $json;\nconst clean = (s) => (s ?? '').toString().replace(/[*_`\\[\\]]/g, '').trim();\nconst q = j.qualification ?? {};\nconst d = j.draft ?? {};\nconst e = j.enrichment;\n\nconst customer = !e ? 'дані недоступні (lookup failed)'\n  : !e.is_customer ? 'новий клієнт'\n  : `${e.orders_count} замовлень, LTV ${e.ltv} грн${(e.tags || []).includes('vip') ? ' ⭐VIP' : ''}`;\n\nconst flags = (d.guardrail_flags ?? []).length ? `\\n🚩 Guardrails: ${d.guardrail_flags.map((f) => f.replace(/_/g, ' ')).join(', ')}` : '';\n\nconst text = [\n  `🔔 Lead ${String(j.lead_id).slice(0, 8)} · ${j.source?.channel}`,\n  `Від: ${clean(j.contact?.name) || '(без імені)'} <${clean(j.contact?.email) || 'no email'}>`,\n  `Інтент: ${q.intent} · терміновість ${q.urgency} · впевненість ${q.confidence}`,\n  `Мова: ${j.message?.language} · Gate: ${String(j._gate_decision).replace(/_/g, ' ')} (поріг ${j._threshold})${flags}`,\n  `Клієнт: ${customer}`,\n  ``,\n  `── Повідомлення ──`,\n  clean(j.message?.body).slice(0, 400),\n  ``,\n  `── Чернетка (conf ${d.send_confidence}) ──`,\n  clean(d.reply_text).slice(0, 900),\n  ``,\n  `Оберіть результат кнопкою нижче 👇`\n].join('\\n');\n\nreturn [{ json: { ...j, _tg_text: text } }];"
+      },
+      "id": "prep-card-r",
+      "name": "Prep Review Card",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_REVIEW_CHAT_ID }}",
+        "text": "={{ $json._tg_text }}",
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "✅ Відправив як є",
+                    "additionalFields": {
+                      "url": "={{ $execution.resumeUrl }}?outcome=approved"
+                    }
+                  },
+                  {
+                    "text": "✏️ З правками",
+                    "additionalFields": {
+                      "url": "={{ $execution.resumeUrl }}?outcome=edited"
+                    }
+                  },
+                  {
+                    "text": "❌ Відхилив",
+                    "additionalFields": {
+                      "url": "={{ $execution.resumeUrl }}?outcome=rejected"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "additionalFields": {}
+      },
+      "id": "send-card-r",
+      "name": "Send Review Card",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        980,
+        440
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "httpMethod": "GET",
+        "options": {}
+      },
+      "id": "wait-decision-r",
+      "name": "Wait for Decision",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        440
+      ],
+      "webhookId": "leadflow-router-decision"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Resumed by the phone tap: $json is the resume GET request. Recover the\n// lead from Prep Review Card; no query param (timeout path) -> 'expired'.\nconst req = $json;\nconst prep = $('Prep Review Card').first().json;\nconst { _tg_text, _path, _threshold, ...lead } = prep;\n\nconst raw = (req.query?.outcome ?? '').toString().toLowerCase();\nconst outcome = ['approved', 'edited', 'rejected'].includes(raw) ? raw : 'expired';\nconst now = new Date().toISOString();\n\nreturn [{ json: {\n  ...lead,\n  routing: { decision: 'human_review', decided_by: 'human', resolved_at: now },\n  pipeline: { ...lead.pipeline, duration_ms: Math.max(0, Date.now() - Date.parse(lead.received_at)) },\n  _human_outcome: outcome\n} }];"
+      },
+      "id": "record-outcome-r",
+      "name": "Record Outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One shared logging chain for all three paths: strip meta, build the flat\n// shadow row. Column semantics documented in docs/router.md.\nconst { _gate_decision, _human_outcome, _path, _threshold, _tg_text, ...lead } = $json;\nconst row = {\n  ts: new Date().toISOString(),\n  lead_id: lead.lead_id,\n  channel: lead.source?.channel ?? '',\n  language: lead.message?.language ?? '',\n  intent: lead.qualification?.intent ?? '',\n  urgency: lead.qualification?.urgency ?? '',\n  qual_confidence: lead.qualification?.confidence ?? 0,\n  send_confidence: lead.draft?.send_confidence ?? 0,\n  guardrail_flags: (lead.draft?.guardrail_flags ?? []).join(';'),\n  gate_decision: _gate_decision ?? '',\n  outcome: _human_outcome ?? '',\n  duration_ms: lead.pipeline?.duration_ms ?? 0\n};\nreturn [{ json: { ...lead, _row: row } }];"
+      },
+      "id": "finalize-row-r",
+      "name": "Finalize & Prep Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1640,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEETS_SPREADSHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "shadow",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ts": "={{ $json._row.ts }}",
+            "lead_id": "={{ $json._row.lead_id }}",
+            "channel": "={{ $json._row.channel }}",
+            "language": "={{ $json._row.language }}",
+            "intent": "={{ $json._row.intent }}",
+            "urgency": "={{ $json._row.urgency }}",
+            "qual_confidence": "={{ $json._row.qual_confidence }}",
+            "send_confidence": "={{ $json._row.send_confidence }}",
+            "guardrail_flags": "={{ $json._row.guardrail_flags }}",
+            "gate_decision": "={{ $json._row.gate_decision }}",
+            "outcome": "={{ $json._row.outcome }}",
+            "duration_ms": "={{ $json._row.duration_ms }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "append-row-r",
+      "name": "Append Log Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1860,
+        260
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sheets response (or its error) replaced the json — restore the clean lead.\n// Logging must never mutate or kill a lead.\nconst { _row, ...lead } = $('Finalize & Prep Row').first().json;\nreturn [{ json: lead }];"
+      },
+      "id": "restore-lead-r",
+      "name": "Restore Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2080,
+        260
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "return-lead-r",
+      "name": "Return Lead",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2300,
+        260
+      ]
+    }
+  ],
+  "connections": {
+    "Receive Lead": {
+      "main": [
+        [
+          {
+            "node": "Apply Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Gate": {
+      "main": [
+        [
+          {
+            "node": "Discarded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discarded?": {
+      "main": [
+        [
+          {
+            "node": "Mark Discarded",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Auto Path?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Discarded": {
+      "main": [
+        [
+          {
+            "node": "Finalize & Prep Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto Path?": {
+      "main": [
+        [
+          {
+            "node": "Has Email?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Review Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Email?": {
+      "main": [
+        [
+          {
+            "node": "Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Review Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reply": {
+      "main": [
+        [
+          {
+            "node": "Mark Auto-Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prep Review Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Auto-Sent": {
+      "main": [
+        [
+          {
+            "node": "Finalize & Prep Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prep Review Card": {
+      "main": [
+        [
+          {
+            "node": "Send Review Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Review Card": {
+      "main": [
+        [
+          {
+            "node": "Wait for Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for Decision": {
+      "main": [
+        [
+          {
+            "node": "Record Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Outcome": {
+      "main": [
+        [
+          {
+            "node": "Finalize & Prep Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize & Prep Row": {
+      "main": [
+        [
+          {
+            "node": "Append Log Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Log Row": {
+      "main": [
+        [
+          {
+            "node": "Restore Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Lead": {
+      "main": [
+        [
+          {
+            "node": "Return Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

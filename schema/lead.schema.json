@@ -1,0 +1,208 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/YOUR_GH_USERNAME/leadflow/schema/lead.schema.json",
+  "title": "LeadFlow Lead",
+  "description": "Canonical lead object passed through the LeadFlow pipeline. Each agent appends only to its own namespace; nothing mutates another agent's fields. Version bumps: MINOR for additive fields, MAJOR for breaking changes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "lead_id",
+    "received_at",
+    "source",
+    "contact",
+    "message",
+    "qualification",
+    "enrichment",
+    "draft",
+    "routing",
+    "pipeline"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Schema contract version. Bump requires migration note in docs/."
+    },
+    "lead_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Generated at intake (n8n crypto/uuid). Primary key everywhere: logs, DLQ, metrics, eval."
+    },
+    "received_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp set at intake."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "raw_ref"],
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": ["gmail", "webhook"],
+          "description": "IG DM is a stretch goal — add to enum only when M-stretch ships (MINOR bump)."
+        },
+        "raw_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Gmail message-id or SHA-256 hash of raw webhook payload. Enables dedup + DLQ replay."
+        }
+      }
+    },
+    "contact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["email", "name"],
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Lowercased at intake. Empty string allowed (webhook leads may lack email); Enrichment treats empty as is_customer=false."
+        },
+        "name": {
+          "type": "string",
+          "description": "Best-effort display name; empty string if unknown."
+        }
+      }
+    },
+    "message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject", "body", "language"],
+      "properties": {
+        "subject": { "type": "string" },
+        "body": { "type": "string", "minLength": 1 },
+        "language": {
+          "type": "string",
+          "enum": ["uk", "ru", "en", "unknown"],
+          "description": "Detected at Qualifier (LLM) or intake heuristic. Drafter MUST reply in this language; 'unknown' forces human_review."
+        }
+      }
+    },
+    "qualification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_lead", "intent", "urgency", "product_interest", "confidence"],
+      "properties": {
+        "is_lead": { "type": ["boolean", "null"], "description": "null = Qualifier has not run yet." },
+        "intent": {
+          "type": ["string", "null"],
+          "enum": ["purchase", "support", "wholesale", "spam", "other", null]
+        },
+        "urgency": {
+          "type": ["string", "null"],
+          "enum": ["low", "med", "high", null]
+        },
+        "product_interest": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Free-text product mentions extracted from message (e.g. 'jordan 4', 'nb 550 EU42')."
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Qualifier self-reported confidence over intent+urgency. 0 before the agent runs."
+        }
+      }
+    },
+    "enrichment": {
+      "description": "Shopify lookup result. Entire object null = enrichment degraded (API failed after retries) — pipeline continues, Drafter treats lead as unknown customer.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["is_customer", "orders_count", "ltv", "last_order_at", "tags"],
+          "properties": {
+            "is_customer": { "type": "boolean" },
+            "orders_count": { "type": "integer", "minimum": 0 },
+            "ltv": { "type": "number", "minimum": 0, "description": "Lifetime value in store currency (UAH)." },
+            "last_order_at": {
+              "type": ["string", "null"],
+              "format": "date-time",
+              "description": "null when is_customer=false or no orders."
+            },
+            "tags": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Shopify customer tags verbatim (e.g. 'vip', 'wholesale')."
+            }
+          }
+        }
+      ]
+    },
+    "draft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reply_text", "send_confidence", "guardrail_flags"],
+      "properties": {
+        "reply_text": { "type": "string", "description": "Empty until Drafter runs. Language must match message.language." },
+        "send_confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Drafter confidence that the reply is safe to auto-send. Any guardrail flag forces 0."
+        },
+        "guardrail_flags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "discount_promise",
+              "unverified_stock_claim",
+              "unverified_delivery_claim",
+              "language_mismatch",
+              "length_exceeded",
+              "off_brand_tone"
+            ]
+          },
+          "description": "Closed enum on purpose: Router logic and eval metrics key off these values. New flag = MINOR schema bump."
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "decided_by", "resolved_at"],
+      "properties": {
+        "decision": {
+          "type": ["string", "null"],
+          "enum": ["auto_send", "human_review", "discard", null],
+          "description": "null until Router runs. spam intent → discard; unknown language or any guardrail flag → human_review."
+        },
+        "decided_by": {
+          "type": ["string", "null"],
+          "enum": ["gate", "human", null],
+          "description": "'gate' = confidence threshold auto-decision; 'human' = Telegram approve/reject."
+        },
+        "resolved_at": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["errors", "retries", "duration_ms"],
+      "properties": {
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["agent", "node", "message", "at"],
+            "properties": {
+              "agent": { "type": "string", "description": "e.g. '03-enrichment'" },
+              "node": { "type": "string", "description": "n8n node name that failed." },
+              "message": { "type": "string" },
+              "at": { "type": "string", "format": "date-time" }
+            }
+          },
+          "description": "Non-fatal (degraded-path) errors. Fatal errors go to DLQ, not here."
+        },
+        "retries": { "type": "integer", "minimum": 0, "description": "Total retry count across all agents for this lead." },
+        "duration_ms": { "type": "integer", "minimum": 0, "description": "End-to-end wall time, set by Router at resolution." }
+      }
+    }
+  }
+}

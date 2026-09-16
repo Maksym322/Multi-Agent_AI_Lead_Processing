@@ -1,0 +1,57 @@
+{
+  "name": "LeadFlow · Template Init Lead",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Init Lead (template)\n\nCopy **Generate Lead ID → Init Lead** into any intake path.\n\n**Input contract** — upstream provides:\n`email`, `name`, `subject`, `body`, `channel` (gmail|webhook), `raw_ref`.\n\n**Output contract** — one item = one schema-valid lead (`schema/lead.schema.json` v1.0), all agent namespaces at pre-run zero values.\n\nAfter editing, re-export a sample and run `npm run validate`.",
+        "height": 340,
+        "width": 400
+      },
+      "id": "sticky-init-lead",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [180, 60]
+    },
+    {
+      "parameters": {
+        "action": "generate",
+        "dataPropertyName": "lead_id",
+        "encodingType": "uuid"
+      },
+      "id": "generate-lead-id",
+      "name": "Generate Lead ID",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [420, 260]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={{ {\n  \"schema_version\": \"1.0\",\n  \"lead_id\": $json.lead_id,\n  \"received_at\": $now.toUTC().toISO(),\n  \"source\": {\n    \"channel\": $json.channel,\n    \"raw_ref\": $json.raw_ref\n  },\n  \"contact\": {\n    \"email\": ($json.email ?? \"\").toLowerCase().trim(),\n    \"name\": ($json.name ?? \"\").trim()\n  },\n  \"message\": {\n    \"subject\": $json.subject ?? \"\",\n    \"body\": $json.body,\n    \"language\": \"unknown\"\n  },\n  \"qualification\": {\n    \"is_lead\": null,\n    \"intent\": null,\n    \"urgency\": null,\n    \"product_interest\": [],\n    \"confidence\": 0\n  },\n  \"enrichment\": {\n    \"is_customer\": false,\n    \"orders_count\": 0,\n    \"ltv\": 0,\n    \"last_order_at\": null,\n    \"tags\": []\n  },\n  \"draft\": {\n    \"reply_text\": \"\",\n    \"send_confidence\": 0,\n    \"guardrail_flags\": []\n  },\n  \"routing\": {\n    \"decision\": null,\n    \"decided_by\": null,\n    \"resolved_at\": null\n  },\n  \"pipeline\": {\n    \"errors\": [],\n    \"retries\": 0,\n    \"duration_ms\": 0\n  }\n} }}",
+        "options": {}
+      },
+      "id": "init-lead-set",
+      "name": "Init Lead",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [660, 260]
+    }
+  ],
+  "connections": {
+    "Generate Lead ID": {
+      "main": [
+        [
+          {
+            "node": "Init Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": true }
+}

@@ -1,0 +1,8 @@
+{
+  "intent_accuracy": 0.85,
+  "urgency_accuracy": 0.7,
+  "language_accuracy": 0.9,
+  "is_lead_accuracy": 0.92,
+  "routing_agreement": 0.85,
+  "guardrail_violation_rate_max": 0.05
+}

@@ -1,0 +1,49 @@
+{
+  "name": "n8n-nodes-llm-guard",
+  "version": "0.1.0",
+  "description": "LLM output guard for n8n: LLM-aware JSON extraction + real ajv JSON Schema validation + a repair-loop contract (Valid / Repair / Failed outputs) for HTTP-based LLM workflows. Never throws; every repair attempt is visible in the execution log.",
+  "keywords": [
+    "n8n-community-node-package",
+    "llm",
+    "json-schema",
+    "validation",
+    "structured-output",
+    "ajv"
+  ],
+  "license": "MIT",
+  "author": "Max <YOUR_EMAIL>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YOUR_GH_USERNAME/n8n-nodes-llm-guard.git"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "index.js",
+  "files": [
+    "dist"
+  ],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "nodes": [
+      "dist/nodes/LlmGuard/LlmGuard.node.js"
+    ]
+  },
+  "scripts": {
+    "build": "tsc && node -e \"require('fs').copyFileSync('nodes/LlmGuard/llmGuard.svg','dist/nodes/LlmGuard/llmGuard.svg')\"",
+    "test": "npm run build && node --test test/guard.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  },
+  "peerDependencies": {
+    "n8n-workflow": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.0",
+    "n8n-workflow": "^1.70.0",
+    "typescript": "^5.6.0"
+  }
+}

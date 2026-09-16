@@ -1,0 +1,243 @@
+{
+  "name": "LeadFlow · 03 Enrichment",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 03 Enrichment\n\n**Purpose:** fill `enrichment.*` from Shopify (is_customer, orders_count, ltv, last_order_at, tags) via ONE GraphQL Admin API call.\n\n**Input contract:** qualified lead from 02 (spam never reaches here — orchestrator branches on `routing.decision`).\n\n**Output contract:** lead with `enrichment` filled, OR `enrichment: null` + `pipeline.errors` entry if Shopify stayed down after backoff (degraded, not dead — Drafter treats null as unknown customer).\n\n**Why GraphQL, not the native Shopify node:** the native node covers orders/products, not customer search; and REST Admin API is legacy for new apps — GraphQL gets customer + lastOrder.createdAt in a single call.\n\n**Setup after import:**\n1. Assign Shopify Access Token credential to **Call Shopify** (scopes: read_customers, read_orders — no write)\n2. Env: `SHOPIFY_SHOP_SUBDOMAIN`, `SHOPIFY_API_VERSION` (defaults 2025-07)",
+        "height": 460,
+        "width": 460
+      },
+      "id": "sticky-overview-e",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-60, -380]
+    },
+    {
+      "parameters": {
+        "content": "### Failure policy: degraded > dead\n\nTwo failure sources converge on **Note Failure**:\n- HTTP node error output (timeouts, 429, 5xx)\n- 200-with-`errors[]` GraphQL responses (throttling reports as this!)\n\nBackoff: initial call + 3 retries, waiting 2s → 4s → 8s (`2^attempt`). Custom loop because n8n's node-level retry only does fixed intervals.\n\nAfter exhaustion the lead CONTINUES with `enrichment: null` and an error logged to `pipeline.errors` — a sneaker inquiry must never die because a CRM lookup was down. `pipeline.retries` counts retries (calls − 1), consistent with 02.\n\n**Unknown email = normal outcome** (`is_customer: false`), it never enters this failure path.",
+        "height": 420,
+        "width": 420,
+        "color": 5
+      },
+      "id": "sticky-failure-e",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [440, -380]
+    },
+    {
+      "parameters": {},
+      "id": "receive-lead-e",
+      "name": "Receive Lead",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1,
+      "position": [-60, 220]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.contact.email }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-has-email-e",
+      "name": "Has Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [140, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Webhook leads may arrive without an email — that's a legal lead per the\n// schema. No email = nothing to look up = clean zero enrichment.\nconst { _enr_attempt, _last_error, _gql, _q, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  _ok: true,\n  _enr_attempt: 0,\n  _enrichment: { is_customer: false, orders_count: 0, ltv: 0, last_order_at: null, tags: [] }\n} }];"
+      },
+      "id": "skip-lookup-e",
+      "name": "Skip Lookup (no email)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Idempotent: also the re-entry point of the backoff loop (reads\n// _enr_attempt/_last_error from json if present).\nconst { _enr_attempt = 0, _last_error = null, _gql, _q, ...lead } = $json;\n\n// Email goes into a Shopify SEARCH QUERY STRING (inside GraphQL variables,\n// so no document injection — but quotes would still break the search syntax).\nconst email = (lead.contact?.email ?? '').toLowerCase().replace(/['\"\\\\]/g, '').trim();\n\nconst GQL = `query LeadEnrichment($q: String!) {\n  customers(first: 1, query: $q) {\n    edges { node {\n      id\n      numberOfOrders\n      amountSpent { amount currencyCode }\n      tags\n      lastOrder { createdAt }\n    } }\n  }\n}`;\n\nreturn [{ json: { ...lead, _enr_attempt, _last_error, _gql: GQL, _q: `email:'${email}'` } }];"
+      },
+      "id": "build-query-e",
+      "name": "Build Shopify Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 140]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $env.SHOPIFY_SHOP_SUBDOMAIN }}.myshopify.com/admin/api/{{ $env.SHOPIFY_API_VERSION || '2025-07' }}/graphql.json",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "shopifyAccessTokenApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ query: $json._gql, variables: { q: $json._q } }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "call-shopify-e",
+      "name": "Call Shopify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [580, 140],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Shopify GraphQL returns HTTP 200 even for errors (including throttling) —\n// resp.errors[] is a failure and must feed the backoff loop, not the merge.\nconst resp = $json;\nconst built = $('Build Shopify Query').first().json;\nconst { _gql, _q, _enr_attempt = 0, _last_error, ...lead } = built;\n\nif (resp.errors?.length || !resp.data) {\n  const msg = 'GraphQL error: ' + (resp.errors?.map((e) => e.message).join('; ') ?? 'no data in response');\n  return [{ json: { ...lead, _enr_attempt, _ok: false, _fail_msg: msg } }];\n}\n\nconst edges = resp.data.customers?.edges ?? [];\nif (!edges.length) {\n  // Unknown email is a NORMAL outcome, not an error.\n  return [{ json: { ...lead, _enr_attempt, _ok: true, _enrichment: { is_customer: false, orders_count: 0, ltv: 0, last_order_at: null, tags: [] } } }];\n}\n\nconst c = edges[0].node;\nreturn [{ json: { ...lead, _enr_attempt, _ok: true, _enrichment: {\n  is_customer: true,\n  orders_count: parseInt(c.numberOfOrders ?? '0', 10) || 0,\n  ltv: parseFloat(c.amountSpent?.amount ?? '0') || 0,\n  last_order_at: c.lastOrder?.createdAt ?? null,\n  tags: Array.isArray(c.tags) ? c.tags.map(String) : []\n} } }];"
+      },
+      "id": "parse-response-e",
+      "name": "Parse Shopify Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 140]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json._ok }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-lookup-ok-e",
+      "name": "Lookup OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1020, 140]
+    },
+    {
+      "parameters": {
+        "jsCode": "const { _ok, _enrichment, _enr_attempt = 0, _fail_msg, _gql, _q, _last_error, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  enrichment: _enrichment,\n  pipeline: { ...lead.pipeline, retries: (lead.pipeline?.retries ?? 0) + _enr_attempt }\n} }];"
+      },
+      "id": "merge-enrichment-e",
+      "name": "Merge Enrichment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1240, 220]
+    },
+    {
+      "parameters": {},
+      "id": "return-lead-e",
+      "name": "Return Lead",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1460, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reached from two places: the HTTP node's ERROR OUTPUT (transport/HTTP\n// failures) and Parse's GraphQL-error path. The error item shape varies by\n// n8n version, so lead + attempt are recovered from the last Build run.\nconst built = $('Build Shopify Query').first().json;\nconst { _gql, _q, _enr_attempt = 0, _last_error, ...lead } = built;\nconst msg = (\n  $json._fail_msg ??\n  $json.error?.message ??\n  $json.error?.description ??\n  (typeof $json.error === 'string' ? $json.error : null) ??\n  'Shopify call failed (unknown error shape)'\n).toString();\nreturn [{ json: { ...lead, _enr_attempt: _enr_attempt + 1, _last_error: msg } }];"
+      },
+      "id": "note-failure-e",
+      "name": "Note Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [800, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json._enr_attempt }}",
+              "operation": "smallerEqual",
+              "value2": 3
+            }
+          ]
+        }
+      },
+      "id": "if-backoff-left-e",
+      "name": "Backoff Left?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1020, 400]
+    },
+    {
+      "parameters": {
+        "amount": "={{ Math.pow(2, $json._enr_attempt) }}",
+        "unit": "seconds"
+      },
+      "id": "wait-backoff-e",
+      "name": "Wait Backoff",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [580, 480],
+      "webhookId": "leadflow-enrichment-backoff"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Terminal failure: the lead LIVES ON with enrichment: null.\n// retries semantic = calls beyond the first (attempt counter − 1).\nconst { _enr_attempt = 0, _last_error, _gql, _q, _fail_msg, _ok, ...lead } = $json;\nreturn [{ json: {\n  ...lead,\n  enrichment: null,\n  pipeline: {\n    ...lead.pipeline,\n    retries: (lead.pipeline?.retries ?? 0) + Math.max(0, _enr_attempt - 1),\n    errors: [\n      ...(lead.pipeline?.errors ?? []),\n      { agent: '03-enrichment', node: 'Call Shopify', message: (_last_error ?? 'unknown').toString(), at: new Date().toISOString() }\n    ]\n  }\n} }];"
+      },
+      "id": "degrade-enrichment-e",
+      "name": "Degrade Enrichment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1240, 480]
+    }
+  ],
+  "connections": {
+    "Receive Lead": {
+      "main": [[{ "node": "Has Email?", "type": "main", "index": 0 }]]
+    },
+    "Has Email?": {
+      "main": [
+        [{ "node": "Build Shopify Query", "type": "main", "index": 0 }],
+        [{ "node": "Skip Lookup (no email)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Skip Lookup (no email)": {
+      "main": [[{ "node": "Merge Enrichment", "type": "main", "index": 0 }]]
+    },
+    "Build Shopify Query": {
+      "main": [[{ "node": "Call Shopify", "type": "main", "index": 0 }]]
+    },
+    "Call Shopify": {
+      "main": [
+        [{ "node": "Parse Shopify Response", "type": "main", "index": 0 }],
+        [{ "node": "Note Failure", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Shopify Response": {
+      "main": [[{ "node": "Lookup OK?", "type": "main", "index": 0 }]]
+    },
+    "Lookup OK?": {
+      "main": [
+        [{ "node": "Merge Enrichment", "type": "main", "index": 0 }],
+        [{ "node": "Note Failure", "type": "main", "index": 0 }]
+      ]
+    },
+    "Merge Enrichment": {
+      "main": [[{ "node": "Return Lead", "type": "main", "index": 0 }]]
+    },
+    "Note Failure": {
+      "main": [[{ "node": "Backoff Left?", "type": "main", "index": 0 }]]
+    },
+    "Backoff Left?": {
+      "main": [
+        [{ "node": "Wait Backoff", "type": "main", "index": 0 }],
+        [{ "node": "Degrade Enrichment", "type": "main", "index": 0 }]
+      ]
+    },
+    "Wait Backoff": {
+      "main": [[{ "node": "Build Shopify Query", "type": "main", "index": 0 }]]
+    },
+    "Degrade Enrichment": {
+      "main": [[{ "node": "Return Lead", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false }
+}

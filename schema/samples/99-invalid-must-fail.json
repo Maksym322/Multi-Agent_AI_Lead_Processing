@@ -1,0 +1,42 @@
+{
+  "schema_version": "2.0",
+  "lead_id": "not-a-uuid",
+  "received_at": "yesterday",
+  "source": {
+    "channel": "instagram",
+    "raw_ref": ""
+  },
+  "contact": {
+    "email": "x@x.com"
+  },
+  "message": {
+    "subject": "",
+    "body": "",
+    "language": "de"
+  },
+  "qualification": {
+    "is_lead": "yes",
+    "intent": "buy",
+    "urgency": "urgent",
+    "product_interest": "jordan",
+    "confidence": 1.5
+  },
+  "enrichment": {
+    "is_customer": true
+  },
+  "draft": {
+    "reply_text": "",
+    "send_confidence": -1,
+    "guardrail_flags": ["made_up_flag"]
+  },
+  "routing": {
+    "decision": "send",
+    "decided_by": "robot",
+    "resolved_at": null
+  },
+  "pipeline": {
+    "errors": [],
+    "retries": -2,
+    "duration_ms": 0
+  }
+}

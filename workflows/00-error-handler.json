@@ -1,0 +1,103 @@
+{
+  "name": "LeadFlow · 00 Error Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 00 Error Handler (global)\n\nCatches ANY unhandled error in the pipeline workflows, recovers the last lead snapshot from the failed execution via the n8n API, and hands off to **07 DLQ Handoff** (row + alert).\n\n**⚠ Setup after import (required):**\n1. In EACH pipeline workflow (01–05, 90): Settings → **Error Workflow** → select `LeadFlow · 00 Error Handler`. (Instance-specific, can't ship in exports.)\n2. Open **Execute DLQ Handoff** → select `LeadFlow · 07 DLQ Handoff` in the dropdown\n3. Env: `N8N_BASE_URL`, `N8N_API_KEY` (Settings → API) — used to fetch execution data for the snapshot. Without it, DLQ rows still land, just without the lead snapshot.\n\nThe DLQ call is continue-on-error: if the DLQ workflow itself is broken, this handler still completes and the failed executions remain visible — bounded, never a cascade.",
+        "height": 460,
+        "width": 470
+      },
+      "id": "sticky-eh",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-60, -340]
+    },
+    {
+      "parameters": {},
+      "id": "error-trigger-eh",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [-60, 220]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.N8N_BASE_URL || 'http://localhost:5678').replace(/\\/$/, '') }}/api/v1/executions/{{ $json.execution.id }}?includeData=true",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-N8N-API-KEY",
+              "value": "={{ $env.N8N_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "fetch-exec-eh",
+      "name": "Fetch Execution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [160, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Walk the failed execution's runData for the freshest lead-shaped json\n// (schema_version + lead_id). Meta keys (_...) are stripped from the\n// snapshot. If the API call failed or nothing lead-shaped exists, the DLQ\n// row simply carries no snapshot — still logged, still alerted.\nconst trigger = $('Error Trigger').first().json;\nconst exec = $json;\nlet lead = null;\ntry {\n  const runData = exec?.data?.resultData?.runData ?? {};\n  let best = null;\n  let bestTime = -1;\n  for (const runs of Object.values(runData)) {\n    for (const run of runs ?? []) {\n      const items = run?.data?.main?.[0] ?? [];\n      for (const it of items) {\n        const js = it?.json;\n        if (js && js.schema_version && js.lead_id && (run.startTime ?? 0) >= bestTime) {\n          bestTime = run.startTime ?? 0;\n          best = js;\n        }\n      }\n    }\n  }\n  if (best) {\n    const clean = {};\n    for (const [k, v] of Object.entries(best)) if (!k.startsWith('_')) clean[k] = v;\n    lead = clean;\n  }\n} catch (e) { /* snapshot stays null */ }\n\nreturn [{ json: {\n  dlq_agent: trigger.workflow?.name ?? 'unknown workflow',\n  dlq_node: trigger.execution?.lastNodeExecuted ?? 'unknown',\n  dlq_error: trigger.execution?.error?.message ?? 'unknown error',\n  dlq_execution_url: trigger.execution?.url ?? '',\n  lead\n} }];"
+      },
+      "id": "extract-snap-eh",
+      "name": "Extract Lead Snapshot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 220]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list",
+          "cachedResultName": "LeadFlow · 07 DLQ Handoff"
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "exec-dlq-eh",
+      "name": "Execute DLQ Handoff",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.1,
+      "position": [600, 220],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "done-eh",
+      "name": "Done",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [820, 220]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Fetch Execution", "type": "main", "index": 0 }]]
+    },
+    "Fetch Execution": {
+      "main": [[{ "node": "Extract Lead Snapshot", "type": "main", "index": 0 }]]
+    },
+    "Extract Lead Snapshot": {
+      "main": [[{ "node": "Execute DLQ Handoff", "type": "main", "index": 0 }]]
+    },
+    "Execute DLQ Handoff": {
+      "main": [[{ "node": "Done", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": { "executionOrder": "v1" },
+  "meta": { "templateCredsSetupCompleted": false }
+}
