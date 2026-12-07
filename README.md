@@ -1,15 +1,26 @@
 # LeadFlow
 
-> **Multi-agent n8n system processing real store traffic — eval-tested with a golden set, shadow-mode validated before auto-send, with retry/DLQ error handling and execution monitoring. Reusable component published as an n8n community node.**
+**Multi-agent e-commerce lead processing pipeline on n8n — schema-validated, guardrail-checked, eval-gated, with Telegram human-in-the-loop and DLQ replay.**
 
-E-commerce lead pipeline for a live Shopify sneaker store (Ukraine). Leads arrive via Gmail or an HMAC-signed webhook, get classified by intent and language (uk/ru/en), enriched from Shopify, drafted a guardrail-checked reply, and routed to gated auto-send or one-tap human review over Telegram.
+> **Stack:** n8n (10 sub-workflows) · TypeScript (`n8n-nodes-llm-guard`) · Node.js · Ajv JSON Schema · Shopify GraphQL · Gmail & HMAC Webhooks · Telegram Bot API · LangFuse · Docker Compose
 
-**Numbers (two-track, honest):**
-- Live: `N` leads/month through the full pipeline; agreement rate `A%` over `W` weeks of shadow mode. *(fill from the shadow sheet)*
-- Replay+synthetic: *(paste the `npm run bench` README line — 500 deterministic leads, seed 42)*
-- Baseline eval: *(link the first committed green report — intent/urgency/language accuracy, routing agreement, guardrail rate over 50 labeled leads)*
+Leads arrive via Gmail or an HMAC-SHA256 signed webhook, are classified by intent and language (`uk` / `ru` / `en`), enriched from Shopify GraphQL, drafted with deterministic guardrails, and routed either to gated auto-send or one-tap human review over Telegram.
 
-📹 Demo video: *(link — script in [docs/launch.md](docs/launch.md))* · 📦 Community node: [`n8n-nodes-llm-guard`](https://www.npmjs.com/package/n8n-nodes-llm-guard)
+---
+
+## At a Glance & Verified Checks
+
+| Area | Verified Implementation |
+| --- | --- |
+| **Schema Contract** | Versioned JSON Schema Draft-07 (`schema/lead.schema.json`) verified with `npm run validate` (valid fixtures + negative test catching 24 schema errors) |
+| **Offline Simulation Suite** | `npm run test:sim` — **9/9 milestone simulations green (`M1`–`M9`)** covering HMAC intake, LLM repair loop, Shopify backoff, deterministic guardrails, routing parity, DLQ replay, daily digest, and community node |
+| **Custom n8n Node** | `node/` (`n8n-nodes-llm-guard`, TypeScript) — builds cleanly with `tsc`, **15/15 unit tests passing** (`cd node && npm test`) |
+| **Eval & Benchmark Harness** | 50-lead multilingual golden set (`eval/`) with shared pure routing gate (`eval/gate.js`) + 500-lead deterministic synthetic generator (`seed 42`) |
+| **Failure Taxonomy** | **Degraded** (Shopify down → continues with `enrichment: null`), **Repaired** (malformed LLM JSON → max 2 repair loops), **Dead-lettered** (Sheets DLQ row + Telegram alert + replay CLI) |
+
+*(Offline validation, simulations, and community node tests are verified locally; live store traffic metrics and public npm publishing require a connected store environment.)*
+
+---
 
 ## Architecture
 
@@ -32,69 +43,54 @@ flowchart LR
   SCH[06 Daily Digest] --> TG2[Telegram digest<br/>volume · auto-resolve % · p95<br/>per-agent latency]
 ```
 
-Each agent is an independent sub-workflow sharing one versioned [lead schema](schema/lead.schema.json) — agents append only to their namespace; the two sanctioned exceptions are documented. Failure taxonomy: **degraded** (Shopify down → lead continues with `enrichment: null`), **repaired** (malformed LLM output → validate-repair loop, max 2 retries), **dead-lettered** (everything else → Sheets row + Telegram alert + one-command replay). Chaos-tested: zero silent losses.
+Each agent is an independent n8n sub-workflow sharing one versioned [lead schema](schema/lead.schema.json) — agents append only to their own namespace.
 
-## Production discipline (the actual point)
+---
 
-- **Eval gate:** no prompt change merges without a green `npm run eval` — 50-lead golden set (uk/ru/en, deliberate hard cases), 6 metrics, confusion matrix. The routing gate is one pure function ([eval/gate.js](eval/gate.js)) mirrored in the Router — parity is machine-tested.
-- **Shadow mode → data-driven threshold:** the kill switch defaults OFF; gate decisions are logged against human outcomes from day one; [analyze-shadow.js](scripts/analyze-shadow.js) recommends the auto-send threshold (≥95% agreement, ≥10 support) — or honestly says "keep collecting".
-- **Guardrails are code, not vibes:** discount promises, unverified stock/delivery claims, language mismatch (incl. shared-alphabet uk/ru detection via «ии»-type markers), length, tone — deterministic checks that force `send_confidence = 0`.
-- **Observability:** LangFuse trace per draft, daily Telegram digest, per-agent latency pulled from the n8n executions API (agents are sub-workflows — the API already has their timings).
+## Production Discipline
 
-## Quick start
+- **Eval gate:** prompt changes are checked against a 50-lead multilingual golden set (`uk`/`ru`/`en`, deliberate hard cases), 6 metrics, and a confusion matrix. The routing gate is one pure function ([eval/gate.js](eval/gate.js)) mirrored in the Router — parity is machine-tested over a 32-lead grid.
+- **Shadow mode → data-driven threshold:** auto-send kill switch defaults **OFF**; gate decisions are logged against human outcomes, and [analyze-shadow.js](scripts/analyze-shadow.js) computes the recommended confidence threshold (`≥95%` agreement, `≥10` support).
+- **Deterministic guardrails (code, not vibes):** discount promises, unverified stock/delivery claims, language mismatch (including shared-alphabet `uk`/`ru` detection), length, and tone force `send_confidence = 0`.
+- **Observability & DLQ:** LangFuse trace per draft, daily Telegram digest with per-agent latency from n8n executions API, and one-command DLQ replay (`scripts/replay-dlq.js`).
+
+---
+
+## Quick Start (Offline Verification — No API Keys Needed)
 
 ```bash
 npm install
-npm run validate   # ajv gate over the lead schema (incl. a negative test)
-npm run test:sim   # 9 offline simulations, ~150 checks — no n8n, no API keys needed
-cd node && npm i && npm test   # community node: tsc build + 15 unit tests
+npm run validate               # Ajv schema gate (valid + negative fixtures)
+npm run test:sim               # 9 offline simulations (M1–M9), all checks
+cd node && npm i && npm test   # n8n-nodes-llm-guard: tsc build + 15 unit tests
 ```
 
-Full deployment (docker compose, credentials, import order, the complete manual-wiring table, smoke sequence, go-live protocol): **[docs/import-guide.md](docs/import-guide.md)**.
+Full live n8n deployment (Docker Compose, credentials, import order, manual wiring table, smoke sequence): **[docs/import-guide.md](docs/import-guide.md)**.
 
 ```bash
-npm run eval          # golden-set regression eval (live n8n)   · eval:smoke = 5 leads
-npm run bench         # 500-lead deterministic benchmark        · bench:smoke = 20
+npm run eval                                 # golden-set regression eval (live n8n)
+npm run bench                                # 500-lead deterministic benchmark
 node scripts/analyze-shadow.js shadow.csv    # threshold recommendation
 node scripts/replay-dlq.js dlq.csv --list    # DLQ replay
 ```
 
-## Repo layout & docs
+---
 
-```
+## Repository Map
+
+```text
 workflows/   10 n8n exports: 00 error handler · 01–05 pipeline · 06 digest · 07 DLQ · 90 eval · 91 node demo
-schema/      lead contract (draft-07) + ajv gate + samples
-eval/        golden set · gate · scorer · runner · thresholds · synthetic 500 · reports/
-node/        n8n-nodes-llm-guard (TypeScript, built, 15 tests)
-scripts/     9 simulations · webhook tester · benchmark · shadow analyzer · DLQ replay
-docs/        per-milestone design notes — start with import-guide.md
+schema/      lead contract (draft-07) + Ajv validator + sample fixtures
+eval/        50-lead golden set · gate · scorer · runner · thresholds · 500-lead synthetic generator
+node/        n8n-nodes-llm-guard (TypeScript community node, built, 15 unit tests)
+scripts/     9 offline simulations · webhook tester · benchmark · shadow analyzer · DLQ replay
+docs/        per-milestone design notes — start with docs/import-guide.md
 deploy/      docker-compose.yml
 ```
 
-| Doc | Covers |
-|---|---|
-| [import-guide.md](docs/import-guide.md) | zero → running, every manual step |
-| [intake.md](docs/intake.md) / [qualifier.md](docs/qualifier.md) / [enrichment.md](docs/enrichment.md) / [drafter.md](docs/drafter.md) / [router.md](docs/router.md) | per-agent design + acceptance checklists |
-| [eval.md](docs/eval.md) | the regression gate, scoring policy, baseline procedure |
-| [error-handling.md](docs/error-handling.md) | failure taxonomy, DLQ, the 6-row chaos table, replay |
-| [monitoring.md](docs/monitoring.md) | digest, two-track load story |
-| [community-node.md](docs/community-node.md) | prior-art record, publish checklist, forum post |
-| [launch.md](docs/launch.md) | demo-video script + remaining live tasks |
+---
 
-## Status
+## Related Projects
 
-| Milestone | State |
-|---|---|
-| M0 Foundations (schema, scaffold, credentials, conventions) | ✅ |
-| M1 Intake (Gmail + HMAC-verified webhook) | ✅ |
-| M2 Qualifier agent | ✅ |
-| M3 Enrichment (Shopify) | ✅ |
-| M4 Reply drafter (guardrails, LangFuse) | ✅ |
-| M5 Eval harness (golden set) | ✅ (baseline: first live run) |
-| M6 Router + human handoff (shadow mode) | ✅ |
-| M7 Error handling + DLQ | ✅ (chaos run: live) |
-| M8 Monitoring + load story | ✅ (numbers: live) |
-| M9 Community node (`n8n-nodes-llm-guard`) | ✅ (publish pending) |
-| M10 Bundle | ✅ |
-
-The eval discipline here, generalized into a pip-installable framework, is my [EvalCore](https://github.com/YOUR_GH_USERNAME/evalcore) project — independent code, shared philosophy.
+- **[Voice Fleet](https://github.com/Maksym322/voice_agent)** ([Live Demo](https://voice.wakslab.xyz)) — Self-hosted real-time Voice AI support platform (LiveKit + FastAPI + Strict Tool Boundary).
+- **[EvalCore + TicketPilot](https://github.com/Maksym322/evalcore)** — Generalized pip-installable LLM evaluation framework + 4-stage RAG engine (`pgvector` + RRF).
